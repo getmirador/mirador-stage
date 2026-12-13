@@ -13,7 +13,6 @@ import {
   outcomeOfDiff,
   outcomeOfSnap,
   StageController,
-  stripItemData,
   summarizeDiffsForAgent,
   summarizeShotsForAgent,
 } from "./stage/controller.ts";
@@ -145,7 +144,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         context.publish({
           type: "snap",
           title: `Stage · ${routeLabelOf(url)}`,
-          data: stripItemData(itemData),
+          data: hydrateItemData(itemData),
         });
 
         const header = input.saveAsBaseline
@@ -192,7 +191,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         context.publish({
           type: "diff",
           title: `Diff · ${routeLabelOf(url)}`,
-          data: stripItemData(itemData),
+          data: hydrateItemData(itemData),
         });
 
         return `Visual diff for ${url} (${diffs.length} ${diffs.length === 1 ? "comparison" : "comparisons"}):\n${summarizeDiffsForAgent(diffs)}`;
@@ -260,6 +259,8 @@ const host: CanvasHost<StageCanvasItemData> = {
     const current = hydrateItemData(item.data);
 
     switch (action.type) {
+      case "hydrate":
+        return current;
       case "pin-at": {
         const shotId = String(action.shotId ?? "");
         const x = Number(action.x);
@@ -268,7 +269,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         if (!shot || !Number.isFinite(x) || !Number.isFinite(y)) throw new Error("Invalid pin target.");
         const pin = await controller.createPinForShot(context.workspace.id, shot, current.pins, { mode: "point", x, y });
         const next: StageCanvasItemData = { ...current, pins: [...current.pins, pin] };
-        context.change(item.id, { data: stripItemData(next) });
+        context.change(item.id, { data: next });
         return pin;
       }
       case "pin-box": {
@@ -278,24 +279,24 @@ const host: CanvasHost<StageCanvasItemData> = {
         if (!shot || !box) throw new Error("Invalid box pin target.");
         const pin = await controller.createPinForShot(context.workspace.id, shot, current.pins, { mode: "box", box });
         const next: StageCanvasItemData = { ...current, pins: [...current.pins, pin] };
-        context.change(item.id, { data: stripItemData(next) });
+        context.change(item.id, { data: next });
         return pin;
       }
       case "update-pin": {
         const pinId = String(action.pinId ?? "");
         const note = String(action.note ?? "");
         const next: StageCanvasItemData = { ...current, pins: current.pins.map((p) => (p.id === pinId ? { ...p, note } : p)) };
-        context.change(item.id, { data: stripItemData(next) });
+        context.change(item.id, { data: next });
         return { ok: true };
       }
       case "remove-pin": {
         const pinId = String(action.pinId ?? "");
         const nextPins = current.pins.filter((p) => p.id !== pinId).map((p, idx) => ({ ...p, index: idx + 1 }));
-        context.change(item.id, { data: stripItemData({ ...current, pins: nextPins }) });
+        context.change(item.id, { data: { ...current, pins: nextPins } });
         return { ok: true };
       }
       case "clear-pins": {
-        context.change(item.id, { data: stripItemData({ ...current, pins: [] }) });
+        context.change(item.id, { data: { ...current, pins: [] } });
         return { ok: true };
       }
       case "send-pins": {

@@ -201,12 +201,19 @@ describe.skipIf(!browserInfo.available)("Stage direct CDP integration", () => {
       expect(snapOut).toContain("Captured 1 baseline snapshot");
       expect(published.length).toBe(1);
       expect(published[0]!.type).toBe("snap");
+      expect(published[0]!.data.shots[0]!.imageDataUrl?.startsWith("data:image/png;base64,")).toBe(true);
       expect(host.items.snap!.outcome?.(published[0]!.data)).toContain("1 shot");
 
       const diffOut = await host.tools.stage_diff!.run({ url: `${baseUrl}/v2`, baselineUrl: `${baseUrl}/v1`, viewports: ["mobile"], theme: "light" }, ctx);
       expect(diffOut).toContain("Visual diff");
       expect(published.length).toBe(2);
       expect(published[1]!.type).toBe("diff");
+      expect(published[1]!.data.kind).toBe("diff");
+      if (published[1]!.data.kind === "diff") {
+        expect(published[1]!.data.diffs[0]!.beforeImageDataUrl?.startsWith("data:image/png;base64,")).toBe(true);
+        expect(published[1]!.data.diffs[0]!.afterImageDataUrl?.startsWith("data:image/png;base64,")).toBe(true);
+        expect(published[1]!.data.diffs[0]!.diffImageDataUrl?.startsWith("data:image/png;base64,")).toBe(true);
+      }
       expect(host.items.diff!.outcome?.(published[1]!.data)).toContain("diff");
     },
     30_000,

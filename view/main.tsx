@@ -327,6 +327,16 @@ function CanvasItemApp() {
       if (next.data.shots.length > 0) {
         setActiveShotId((prev) => (prev && next.data.shots.some((s) => s.id === prev) ? prev : next.data.shots[0]!.id));
       }
+      const needsHydrate =
+        next.data.shots.some((s) => !s.imageDataUrl) ||
+        (next.data.kind === "diff" && next.data.diffs.some((d) => !d.beforeImageDataUrl || !d.afterImageDataUrl || !d.diffImageDataUrl));
+      if (needsHydrate) {
+        void sendAction<StageCanvasItemData>({ type: "hydrate" })
+          .then((hydrated) => {
+            if (hydrated) setItem((cur) => (cur && cur.id === next.id ? { ...cur, data: hydrated } : cur));
+          })
+          .catch(() => {});
+      }
     });
   }, []);
 
