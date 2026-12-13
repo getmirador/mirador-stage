@@ -45,8 +45,8 @@ export class StageBrowser {
     await this.pool.close();
   }
 
-  async captureShot(options: CaptureOptions): Promise<StageShot> {
-    const page = await this.pool.openPage();
+  async captureShot(options: CaptureOptions & { persistent?: boolean }): Promise<StageShot> {
+    const page = await this.pool.openPage({ persistent: options.persistent });
     try {
       const { consoleErrors, networkFailures } = await this.prepareAndNavigate(page, options.url, options.viewport, options.theme, options.settleMs ?? DEFAULT_SETTLE_MS);
 
@@ -92,8 +92,8 @@ export class StageBrowser {
     }
   }
 
-  async inspectTarget(options: InspectShotOptions): Promise<InspectShotResult> {
-    const page = await this.pool.openPage();
+  async inspectTarget(options: InspectShotOptions & { persistent?: boolean }): Promise<InspectShotResult> {
+    const page = await this.pool.openPage({ persistent: options.persistent });
     try {
       await this.prepareAndNavigate(page, options.url, options.viewport, options.theme, options.settleMs ?? DEFAULT_SETTLE_MS);
       const raw = await evaluateValue(page, buildInspectExpression(options.target));

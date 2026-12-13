@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { BrowserInfo } from "./model.ts";
@@ -230,30 +230,34 @@ export interface ManagedPage {
   close(): Promise<void>;
 }
 
-/** Manages one lazily-launched headless Chromium process with idle shutdown and isolated browser contexts per page. */
+/** Manages one lazily-launched headless Chromium process with idle shutdown and optional persistent browser profile. */
 export class CdpBrowserPool {
   private proc: Bun.Subprocess<"ignore", "pipe", "pipe"> | null = null;
   private client: CdpClient | null = null;
-  private userDataDir: string | null = null;
+  private tempUserDataDir: string | null = null;
   private launching: Promise<CdpClient> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private activePages = 0;
 
-  constructor() {
+  constructor(private readonly persistentProfileDir?: string) {
     process.once("exit", () => {
       this.killSync();
     });
   }
 
-  async openPage(): Promise<ManagedPage> {
+  async openPage(options: { persistent?: boolean } = {}): Promise<ManagedPage> {
     this.clearIdleTimer();
     const client = await this.ensureClient();
-    const { browserContextId } = await client.send<{ browserContextId: string }>("Target.createBrowserContext", {
-      disposeOnDetach: true,
-    });
+    let browserContextId: string | undefined;
+    if (!options.persistent) {
+      const created = await client.send<{ browserContextId: string }>("Target.createBrowserContext", {
+        disposeOnDetach: true,
+      });
+      browserContextId = created.browserContextId;
+    }
     const { targetId } = await client.send<{ targetId: string }>("Target.createTarget", {
       url: "about:blank",
-      browserContextId,
+      ...(browserContextId ? { browserContextId } : {}),
     });
     const { sessionId } = await client.send<{ sessionId: string }>("Target.attachToTarget", {
       targetId,
@@ -280,7 +284,9 @@ export class CdpBrowserPool {
         try {
           if (client.isOpen) {
             await client.send("Target.closeTarget", { targetId }, undefined, 3000).catch(() => {});
-            await client.send("Target.disposeBrowserContext", { browserContextId }, undefined, 3000).catch(() => {});
+            if (browserContextId) {
+              await client.send("Target.disposeBrowserContext", { browserContextId }, undefined, 3000).catch(() => {});
+            }
           }
         } finally {
           this.activePages = Math.max(0, this.activePages - 1);
@@ -331,8 +337,15 @@ export class CdpBrowserPool {
       throw new Error(info.error ?? "No local Chromium browser available.");
     }
 
-    const userDataDir = mkdtempSync(join(tmpdir(), "mirador-stage-chrome-"));
-    this.userDataDir = userDataDir;
+    let userDataDir: string;
+    if (this.persistentProfileDir) {
+      mkdirSync(this.persistentProfileDir, { recursive: true });
+      userDataDir = this.persistentProfileDir;
+      this.tempUserDataDir = null;
+    } else {
+      userDataDir = mkdtempSync(join(tmpdir(), "mirador-stage-chrome-"));
+      this.tempUserDataDir = userDataDir;
+    }
 
     const isHeadlessShell = basename(info.executablePath).includes("headless-shell");
     const args = [
@@ -377,8 +390,8 @@ export class CdpBrowserPool {
         // Already exited.
       }
     }
-    const dir = this.userDataDir;
-    this.userDataDir = null;
+    const dir = this.tempUserDataDir;
+    this.tempUserDataDir = null;
     if (dir) {
       try {
         rmSync(dir, { recursive: true, force: true });

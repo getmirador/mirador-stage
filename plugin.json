@@ -2,11 +2,11 @@
   "name": "stage",
   "title": "Stage",
   "icon": "icon.svg",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "api": 32,
   "guide": "guide.md",
-  "tagline": "Visual UI review, DOM-aware Point-and-Ask, and before/after diffs for your running web app.",
-  "description": "Snap your running local web app across desktop, tablet, and mobile viewports in both light and dark themes using local Chrome over CDP. Click or box-select any element to capture its CSS selector, computed styles, framework source hint, and cropped PNG for the agent. Compare before/after screenshots with a split slider and pixel-diff overlay, and catch console errors, failed network requests, overflow, and accessibility regressions automatically.",
+  "tagline": "Interactive local browser, DOM-aware Point-and-Ask, and before/after visual diffs for your running web app.",
+  "description": "Browse, drive, and visually review your running local web app inside Mirador using local Chrome over CDP. Interact with live pages (click, type, scroll, navigate, keep login cookies), flip to Pin & Ask to inspect any live DOM element's selector, computed CSS, framework source hint, and cropped PNG, let agents drive multi-step flows with stage_act, and compare before/after pixel diffs with console, network, overflow, and accessibility checks.",
   "canvas": {
     "host": "host.ts",
     "view": "dist/view.js"

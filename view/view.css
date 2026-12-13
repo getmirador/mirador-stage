@@ -162,10 +162,47 @@ button {
   color: var(--mirador-text, light-dark(#111827, #f3f4f6));
 }
 
+.nav-btns {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.btn-icon {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  border: 1px solid var(--mirador-border, light-dark(#cfd6e2, #313744));
+  background: var(--mirador-bg, light-dark(#ffffff, #171b24));
+  color: inherit;
+  font-size: 13px;
+  padding: 0;
+}
+.btn-icon:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.mode-seg button.active {
+  background: var(--mirador-accent, #4f46e5);
+  color: #ffffff;
+}
+
 .browser-chip {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11px;
   color: var(--mirador-muted, light-dark(#6b7280, #8f96a6));
+}
+
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: light-dark(#16a34a, #22c55e);
 }
 
 .route-chip {
@@ -333,14 +370,66 @@ button {
   position: relative;
   display: inline-block;
   max-width: 100%;
-  cursor: crosshair;
   border-radius: 6px;
   box-shadow: 0 6px 24px light-dark(rgba(0,0,0,0.12), rgba(0,0,0,0.5));
   user-select: none;
+  outline: none;
+}
+.shot-image-surface.mode-pin {
+  cursor: crosshair;
+}
+.shot-image-surface.mode-interact {
+  cursor: pointer;
+}
+.shot-image-surface.mode-interact:focus {
+  box-shadow: 0 0 0 2px var(--mirador-accent, #4f46e5), 0 6px 24px light-dark(rgba(0,0,0,0.12), rgba(0,0,0,0.5));
 }
 .shot-image-surface.is-busy {
   cursor: wait;
   opacity: 0.85;
+}
+
+.click-ripple {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  margin-left: -12px;
+  margin-top: -12px;
+  border-radius: 50%;
+  border: 2px solid var(--mirador-accent, #4f46e5);
+  background: rgba(79, 70, 229, 0.18);
+  pointer-events: none;
+  animation: stage-ripple 0.45s ease-out forwards;
+}
+
+@keyframes stage-ripple {
+  0% { transform: scale(0.4); opacity: 1; }
+  100% { transform: scale(1.8); opacity: 0; }
+}
+
+.interact-input-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--mirador-border, light-dark(#e5e8ef, #232833));
+  background: var(--mirador-panel, light-dark(#f6f8fb, #151820));
+  flex-shrink: 0;
+}
+
+.interact-text-input {
+  flex: 1;
+  min-width: 120px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--mirador-border, light-dark(#cfd6e2, #313744));
+  background: var(--mirador-bg, light-dark(#ffffff, #101217));
+  color: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.interact-text-input:focus {
+  border-color: var(--mirador-accent, #4f46e5);
 }
 .shot-image-surface img {
   display: block;

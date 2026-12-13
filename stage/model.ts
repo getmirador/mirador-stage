@@ -153,6 +153,32 @@ export interface BrowserInfo {
   error?: string;
 }
 
+export interface LiveSessionInfo {
+  active: boolean;
+  url: string;
+  title: string;
+  viewport: ViewportSpec;
+  theme: ThemeScheme;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  scrollX: number;
+  scrollY: number;
+  focusedTag?: string;
+}
+
+export type ActStep =
+  | { action: "navigate"; url: string }
+  | { action: "click"; selector?: string; text?: string; x?: number; y?: number }
+  | { action: "hover"; selector?: string; text?: string; x?: number; y?: number }
+  | { action: "fill"; selector?: string; value: string; clear?: boolean }
+  | { action: "type"; text: string }
+  | { action: "press"; key: string }
+  | { action: "scroll"; deltaX?: number; deltaY?: number; x?: number; y?: number }
+  | { action: "wait"; ms?: number; selector?: string }
+  | { action: "back" }
+  | { action: "forward" }
+  | { action: "reload" };
+
 export interface StageTabState {
   workspaceName: string;
   browser: BrowserInfo;
@@ -168,6 +194,7 @@ export interface StageTabState {
   diffs: ShotDiff[];
   pins: StagePin[];
   lastTurnAutoDiffAt: number | null;
+  live: LiveSessionInfo | null;
 }
 
 export interface StageSnapItemData {

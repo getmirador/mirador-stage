@@ -61,6 +61,7 @@ describe("Stage model helpers", () => {
     expect(host.items.snap?.placement).toBe("page");
     expect(host.items.diff?.placement).toBe("page");
     expect(typeof host.tools.stage_snap?.run).toBe("function");
+    expect(typeof host.tools.stage_act?.run).toBe("function");
     expect(typeof host.tools.stage_diff?.run).toBe("function");
     expect(typeof host.tools.stage_inspect?.run).toBe("function");
     expect(typeof host.workspaceTab?.state).toBe("function");

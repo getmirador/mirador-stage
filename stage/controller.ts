@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { CanvasPluginStorage } from "../mirador/api.ts";
 import { StageBrowser } from "./browser.ts";
-import { discoverBrowser } from "./cdp.ts";
+import { CdpBrowserPool, discoverBrowser } from "./cdp.ts";
 import { diffPngs } from "./diff.ts";
 import {
   baselineKey,
@@ -13,6 +13,8 @@ import {
   parseViewport,
   routeLabelOf,
   themesOf,
+  type ActStep,
+  type LiveSessionInfo,
   type Rect,
   type ShotDiff,
   type StageCanvasItemData,
@@ -22,9 +24,9 @@ import {
   type StageTabState,
   type ThemeMode,
   type ThemeScheme,
-  type ViewportSpec,
 } from "./model.ts";
 import { pngToDataUrl } from "./png.ts";
+import { LivePageSession, type LiveSnapResult } from "./session.ts";
 
 const STATE_KEY = "stage:workspace-state:v1";
 const MAX_ROUTES = 12;
@@ -49,6 +51,7 @@ export interface CaptureRequest {
   themeMode?: ThemeMode;
   saveAsBaseline?: boolean;
   fullPage?: boolean;
+  useLiveSession?: boolean;
 }
 
 export interface CompareRequest {
@@ -59,12 +62,22 @@ export interface CompareRequest {
 }
 
 export interface InspectRequest {
-  url: string;
+  url?: string;
   viewport?: string;
   theme?: ThemeScheme;
   selector?: string;
   point?: { x: number; y: number };
   box?: Rect;
+  useLiveSession?: boolean;
+}
+
+export interface ActRequest {
+  url?: string;
+  viewport?: string;
+  theme?: ThemeScheme;
+  steps: ActStep[];
+  saveAsBaseline?: boolean;
+  diffAgainstBaseline?: boolean;
 }
 
 function emptyState(): PersistedWorkspaceState {
@@ -139,24 +152,11 @@ export function hydrateItemData(data: StageCanvasItemData): StageCanvasItemData 
   };
 }
 
-export function stripItemData(data: StageCanvasItemData): StageCanvasItemData {
-  if (data.kind === "diff") {
-    return {
-      ...data,
-      diffs: data.diffs.map(stripDiffData),
-      shots: data.shots.map(stripShotData),
-      pins: data.pins.map(stripPinData),
-    };
-  }
-  return {
-    ...data,
-    shots: data.shots.map(stripShotData),
-    pins: data.pins.map(stripPinData),
-  };
-}
-
-/** Manages per-workspace Stage state, captures, visual diffs, Point-and-Ask pins, and turn watching. */
+/** Manages per-workspace Stage state, persistent live sessions, captures, visual diffs, pins, and turn watching. */
 export class StageController {
+  private readonly pool: CdpBrowserPool;
+  private readonly browser: StageBrowser;
+  private readonly sessions = new Map<string, LivePageSession>();
   private readonly capturingWorkspaces = new Set<string>();
   private readonly lastErrors = new Map<string, string | null>();
   private readonly conversationWorkspaces = new Map<string, string>();
@@ -164,11 +164,18 @@ export class StageController {
   private readonly turnBaselines = new Map<string, Record<string, StageShot>>();
 
   constructor(
-    private readonly browser = new StageBrowser(),
+    browser?: StageBrowser,
     private readonly cacheRoot = process.env.STAGE_CACHE_DIR || join(homedir(), ".mirador", "stage-cache"),
-  ) {}
+  ) {
+    this.pool = new CdpBrowserPool(join(this.cacheRoot, "chrome-profile"));
+    this.browser = browser ?? new StageBrowser(this.pool);
+  }
 
   async close(): Promise<void> {
+    for (const session of this.sessions.values()) {
+      await session.close().catch(() => {});
+    }
+    this.sessions.clear();
     await this.browser.close();
   }
 
@@ -179,12 +186,17 @@ export class StageController {
     return dir;
   }
 
-  linkConversation(conversationId: string, workspaceId: string) {
-    this.conversationWorkspaces.set(conversationId, workspaceId);
+  private sessionFor(workspaceId: string): LivePageSession {
+    let session = this.sessions.get(workspaceId);
+    if (!session) {
+      session = new LivePageSession(this.pool, this.cacheDirFor(workspaceId));
+      this.sessions.set(workspaceId, session);
+    }
+    return session;
   }
 
-  workspaceForConversation(conversationId: string): string | null {
-    return this.conversationWorkspaces.get(conversationId) ?? null;
+  linkConversation(conversationId: string, workspaceId: string) {
+    this.conversationWorkspaces.set(conversationId, workspaceId);
   }
 
   readPersisted(storage: CanvasPluginStorage): PersistedWorkspaceState {
@@ -219,10 +231,11 @@ export class StageController {
 
   tabState(workspaceId: string, workspaceName: string, storage: CanvasPluginStorage): StageTabState {
     const state = this.readPersisted(storage);
+    const live = this.sessions.get(workspaceId)?.info ?? null;
     return {
       workspaceName,
       browser: discoverBrowser(),
-      url: state.url,
+      url: live?.active && live.url ? live.url : state.url,
       routes: state.routes,
       selectedViewports: state.selectedViewports,
       themeMode: state.themeMode,
@@ -234,6 +247,7 @@ export class StageController {
       diffs: state.diffs.map(hydrateDiff),
       pins: state.pins.map(hydratePin),
       lastTurnAutoDiffAt: state.lastTurnAutoDiffAt,
+      live,
     };
   }
 
@@ -278,8 +292,140 @@ export class StageController {
     this.writePersisted(workspaceId, storage, state);
   }
 
+  /** Applies a live interaction result back into workspace state (replacing/prepending the live shot and recomputing diffs). */
+  private commitLiveResult(
+    workspaceId: string,
+    storage: CanvasPluginStorage,
+    result: LiveSnapResult,
+    options: { saveAsBaseline?: boolean } = {},
+  ): { shot: StageShot; live: LiveSessionInfo; diffs: ShotDiff[] } {
+    const next = this.readPersisted(storage);
+    next.url = result.shot.url;
+    if (!next.routes.some((r) => r.url === result.shot.url)) {
+      next.routes = [{ id: `route-${Date.now()}`, url: result.shot.url, label: routeLabelOf(result.shot.url) }, ...next.routes].slice(0, MAX_ROUTES);
+    }
+    // Keep the live shot first; replace any previous shot with matching viewport + theme.
+    const others = next.shots.filter(
+      (s) => !(s.viewport.id === result.shot.viewport.id && s.theme === result.shot.theme),
+    );
+    next.shots = [result.shot, ...others];
+
+    if (options.saveAsBaseline) {
+      next.baselines[baselineKey(result.shot.url, result.shot.viewport.id, result.shot.theme)] = result.shot;
+      next.diffs = [];
+    } else {
+      next.diffs = this.computeDiffs(workspaceId, next.shots, next.baselines);
+    }
+    this.writePersisted(workspaceId, storage, next);
+    return { shot: result.shot, live: result.live, diffs: next.diffs.map(hydrateDiff) };
+  }
+
+  private async runLiveAction(
+    workspaceId: string,
+    storage: CanvasPluginStorage,
+    fn: (session: LivePageSession, state: PersistedWorkspaceState) => Promise<LiveSnapResult>,
+    options: { saveAsBaseline?: boolean } = {},
+  ) {
+    this.capturingWorkspaces.add(workspaceId);
+    this.lastErrors.set(workspaceId, null);
+    try {
+      const state = this.readPersisted(storage);
+      const session = this.sessionFor(workspaceId);
+      const result = await fn(session, state);
+      const committed = this.commitLiveResult(workspaceId, storage, result, options);
+      return { ...committed, stepLog: result.stepLog };
+    } catch (error) {
+      this.lastErrors.set(workspaceId, error instanceof Error ? error.message : String(error));
+      throw error;
+    } finally {
+      this.capturingWorkspaces.delete(workspaceId);
+    }
+  }
+
+  async liveOpen(workspaceId: string, storage: CanvasPluginStorage, rawUrl?: string, viewportId?: string, theme?: ThemeScheme) {
+    return this.runLiveAction(workspaceId, storage, async (session, state) => {
+      const url = rawUrl?.trim() ? rawUrl : state.url;
+      const vp = parseViewport(viewportId ?? state.selectedViewports[0] ?? "desktop");
+      const th: ThemeScheme = theme ?? (state.themeMode === "dark" ? "dark" : "light");
+      return session.openUrl(url, vp, th);
+    });
+  }
+
+  async liveClick(workspaceId: string, storage: CanvasPluginStorage, x: number, y: number) {
+    return this.runLiveAction(workspaceId, storage, (session) => session.clickAt(x, y));
+  }
+
+  async liveHover(workspaceId: string, storage: CanvasPluginStorage, x: number, y: number) {
+    return this.runLiveAction(workspaceId, storage, (session) => session.hoverAt(x, y));
+  }
+
+  async liveType(workspaceId: string, storage: CanvasPluginStorage, text: string) {
+    return this.runLiveAction(workspaceId, storage, (session) => session.typeText(text));
+  }
+
+  async livePress(workspaceId: string, storage: CanvasPluginStorage, key: string) {
+    return this.runLiveAction(workspaceId, storage, (session) => session.pressKey(key));
+  }
+
+  async liveScroll(workspaceId: string, storage: CanvasPluginStorage, deltaX: number, deltaY: number, x?: number, y?: number) {
+    return this.runLiveAction(workspaceId, storage, (session) => session.scrollBy(deltaX, deltaY, x, y));
+  }
+
+  async liveBack(workspaceId: string, storage: CanvasPluginStorage) {
+    return this.runLiveAction(workspaceId, storage, (session) => session.goBack());
+  }
+
+  async liveForward(workspaceId: string, storage: CanvasPluginStorage) {
+    return this.runLiveAction(workspaceId, storage, (session) => session.goForward());
+  }
+
+  async liveReload(workspaceId: string, storage: CanvasPluginStorage) {
+    return this.runLiveAction(workspaceId, storage, (session) => session.reload());
+  }
+
+  async liveConfigure(workspaceId: string, storage: CanvasPluginStorage, viewportId?: string, theme?: ThemeScheme) {
+    return this.runLiveAction(workspaceId, storage, (session) =>
+      session.configure(viewportId ? parseViewport(viewportId) : undefined, theme),
+    );
+  }
+
+  async liveClearSession(workspaceId: string, storage: CanvasPluginStorage) {
+    const session = this.sessions.get(workspaceId);
+    if (session) await session.clearSession();
+    const state = this.readPersisted(storage);
+    state.shots = [];
+    state.diffs = [];
+    state.pins = [];
+    this.writePersisted(workspaceId, storage, state);
+  }
+
+  async act(workspaceId: string, storage: CanvasPluginStorage, req: ActRequest) {
+    return this.runLiveAction(
+      workspaceId,
+      storage,
+      async (session, state) => {
+        const viewport = req.viewport ? parseViewport(req.viewport) : session.info?.viewport ?? parseViewport(state.selectedViewports[0] ?? "desktop");
+        const theme: ThemeScheme = req.theme ?? session.info?.theme ?? (state.themeMode === "dark" ? "dark" : "light");
+        return session.runSteps({
+          url: req.url,
+          viewport,
+          theme,
+          steps: req.steps,
+        });
+      },
+      { saveAsBaseline: req.saveAsBaseline },
+    );
+  }
+
   async capture(workspaceId: string, storage: CanvasPluginStorage, req: CaptureRequest = {}): Promise<{ shots: StageShot[]; diffs: ShotDiff[] }> {
     const state = this.readPersisted(storage);
+    if (req.useLiveSession && this.sessions.get(workspaceId)?.isOpen) {
+      const res = await this.runLiveAction(workspaceId, storage, (session) => session.snapshotCurrent(), {
+        saveAsBaseline: req.saveAsBaseline,
+      });
+      return { shots: [res.shot], diffs: res.diffs };
+    }
+
     const url = normalizeUrl(req.url ?? state.url);
     const viewportSpecs = (req.viewports && req.viewports.length > 0 ? req.viewports : state.selectedViewports).map(parseViewport);
     const themeMode = req.themeMode ?? state.themeMode;
@@ -291,14 +437,24 @@ export class StageController {
     try {
       const cacheDir = this.cacheDirFor(workspaceId);
       const shots: StageShot[] = [];
+
+      // First viewport/theme opens in the live persistent session so Interact mode & cookies stay warm immediately.
+      const firstVp = viewportSpecs[0]!;
+      const firstTheme = themes[0]!;
+      const session = this.sessionFor(workspaceId);
+      const liveFirst = await session.openUrl(url, firstVp, firstTheme);
+      shots.push(liveFirst.shot);
+
       for (const viewport of viewportSpecs) {
         for (const theme of themes) {
+          if (viewport.id === firstVp.id && theme === firstTheme) continue;
           const shot = await this.browser.captureShot({
             url,
             viewport,
             theme,
             cacheDir,
             fullPage: req.fullPage,
+            persistent: true,
           });
           shots.push(shot);
         }
@@ -349,7 +505,7 @@ export class StageController {
         baselineUrl = normalizeUrl(req.baselineUrl);
         for (const viewport of viewportSpecs) {
           for (const theme of themes) {
-            const baseShot = await this.browser.captureShot({ url: baselineUrl, viewport, theme, cacheDir });
+            const baseShot = await this.browser.captureShot({ url: baselineUrl, viewport, theme, cacheDir, persistent: true });
             baselines[baselineKey(url, viewport.id, theme)] = baseShot;
           }
         }
@@ -358,7 +514,7 @@ export class StageController {
       const shots: StageShot[] = [];
       for (const viewport of viewportSpecs) {
         for (const theme of themes) {
-          shots.push(await this.browser.captureShot({ url, viewport, theme, cacheDir }));
+          shots.push(await this.browser.captureShot({ url, viewport, theme, cacheDir, persistent: true }));
         }
       }
 
@@ -402,9 +558,6 @@ export class StageController {
   }
 
   async inspectStandalone(workspaceId: string, req: InspectRequest) {
-    const url = normalizeUrl(req.url);
-    const viewport = parseViewport(req.viewport ?? "desktop");
-    const theme: ThemeScheme = req.theme ?? "light";
     const target = req.selector
       ? ({ kind: "selector", selector: req.selector } as const)
       : req.box
@@ -414,12 +567,23 @@ export class StageController {
           : (() => {
               throw new Error("Provide a CSS selector, point { x, y }, or box { x, y, width, height } to inspect.");
             })();
+
+    const session = this.sessions.get(workspaceId);
+    if ((req.useLiveSession || !req.url) && session?.isOpen) {
+      return session.inspectLive(target);
+    }
+    if (!req.url) throw new Error("Provide a url to inspect, or open a live page with stage_act / stage_snap first.");
+
+    const url = normalizeUrl(req.url);
+    const viewport = parseViewport(req.viewport ?? "desktop");
+    const theme: ThemeScheme = req.theme ?? "light";
     return this.browser.inspectTarget({
       url,
       viewport,
       theme,
       target,
       cacheDir: this.cacheDirFor(workspaceId),
+      persistent: true,
     });
   }
 
@@ -431,14 +595,28 @@ export class StageController {
     note = "",
   ): Promise<StagePin> {
     const existingPngBytes = existsSync(shot.imagePath) ? new Uint8Array(readFileSync(shot.imagePath)) : undefined;
-    const inspectResult = await this.browser.inspectTarget({
-      url: shot.url,
-      viewport: shot.viewport,
-      theme: shot.theme,
-      target: target.mode === "point" ? { kind: "point", x: target.x, y: target.y } : { kind: "box", box: target.box },
-      cacheDir: this.cacheDirFor(workspaceId),
-      existingPngBytes,
-    });
+    const inspectTarget = target.mode === "point" ? ({ kind: "point", x: target.x, y: target.y } as const) : ({ kind: "box", box: target.box } as const);
+
+    // Prefer the live session when its URL, viewport & theme match so modals, scroll & form state stay intact!
+    const session = this.sessions.get(workspaceId);
+    const liveMatches =
+      session?.isOpen &&
+      session.info &&
+      session.info.url === shot.url &&
+      session.info.viewport.id === shot.viewport.id &&
+      session.info.theme === shot.theme;
+
+    const inspectResult = liveMatches
+      ? await session!.inspectLive(inspectTarget, existingPngBytes)
+      : await this.browser.inspectTarget({
+          url: shot.url,
+          viewport: shot.viewport,
+          theme: shot.theme,
+          target: inspectTarget,
+          cacheDir: this.cacheDirFor(workspaceId),
+          existingPngBytes,
+          persistent: true,
+        });
 
     const nextIndex = existingPins.reduce((max, p) => Math.max(max, p.index), 0) + 1;
     return {
@@ -533,7 +711,7 @@ export class StageController {
               const map: Record<string, StageShot> = {};
               for (const viewport of viewports) {
                 for (const theme of themes) {
-                  const shot = await this.browser.captureShot({ url, viewport, theme, cacheDir });
+                  const shot = await this.browser.captureShot({ url, viewport, theme, cacheDir, persistent: true });
                   map[baselineKey(url, viewport.id, theme)] = shot;
                 }
               }
@@ -545,7 +723,7 @@ export class StageController {
             const afterShots: StageShot[] = [];
             for (const viewport of viewports) {
               for (const theme of themes) {
-                afterShots.push(await this.browser.captureShot({ url, viewport, theme, cacheDir }));
+                afterShots.push(await this.browser.captureShot({ url, viewport, theme, cacheDir, persistent: true }));
               }
             }
             const diffs = this.computeDiffs(workspaceId, afterShots, beforeMap);
