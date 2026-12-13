@@ -1,0 +1,27 @@
+{
+  "name": "stage",
+  "title": "Stage",
+  "icon": "icon.svg",
+  "version": "0.1.0",
+  "api": 32,
+  "guide": "guide.md",
+  "tagline": "Visual UI review, DOM-aware Point-and-Ask, and before/after diffs for your running web app.",
+  "description": "Snap your running local web app across desktop, tablet, and mobile viewports in both light and dark themes using local Chrome over CDP. Click or box-select any element to capture its CSS selector, computed styles, framework source hint, and cropped PNG for the agent. Compare before/after screenshots with a split slider and pixel-diff overlay, and catch console errors, failed network requests, overflow, and accessibility regressions automatically.",
+  "canvas": {
+    "host": "host.ts",
+    "view": "dist/view.js"
+  },
+  "settings": [
+    {
+      "id": "open-items",
+      "label": "Open visual diffs",
+      "hint": "Where a visual diff or snapshot published by the agent opens.",
+      "choices": [
+        { "value": "beside", "label": "In the canvas pane, beside the chat" },
+        { "value": "fullscreen", "label": "Full screen, over the chat" }
+      ],
+      "default": "beside"
+    }
+  ],
+  "build": "bun install --frozen-lockfile && bun run build"
+}
