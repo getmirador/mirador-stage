@@ -1,4 +1,4 @@
-# Stage v1 Design Specification
+# Stage v0.3 Architecture
 
 ## Goal
 
@@ -10,43 +10,36 @@ Give Mirador the same tight visual feedback loop for **real running web apps** t
 Target Web App (localhost / file://)
         │
         ▼
-  Direct CDP Driver (stage/cdp.ts, stage/browser.ts)
+  Direct CDP Driver (stage/cdp.ts, stage/cdp-helpers.ts, stage/browser.ts, stage/session.ts)
   - Auto-discovers Chrome / Chromium / Brave / Edge / Playwright Chromium
-  - Launches headless browser on ephemeral port with idle shutdown
-  - Emulates viewport, DPR, prefers-color-scheme (light / dark)
-  - Collects console errors, failed network requests, layout overflow, a11y checks
-  - Resolves click / box coordinates to DOM selector, computed CSS & React/Vue/Svelte source hint
+  - Per-workspace, per-profile isolated Chrome user-data-dir (profiles/<name>/)
+  - Visible Chrome login handoff releasing SingletonLock for OAuth / SSO / 2FA
+  - Live CDP Page.startScreencast JPEG frames (memory-only, auto-stops when hidden)
+  - Multi-tab & popup target discovery (Target.setDiscoverTargets)
+  - Emulation: viewport, DPR, touch, light/dark, reduced-motion, throttling, extra headers, Fetch mocks
+  - Full Console logs, full Network waterfall + response bodies, Cookies/Storage, JS eval, ARIA tree
+  - DOM selector, CSS box-model, computed styles & React/Vue/Svelte source hint
         │
         ▼
-  Pure TS PNG & Pixel Diff Engine (stage/png.ts, stage/diff.ts)
+  Pure TS PNG, Diff & Suite Engine (stage/png.ts, stage/diff.ts, stage/suite.ts, stage/steps.ts)
   - Zero-dependency PNG decoder/encoder (8-bit RGB/RGBA, all 5 filters) via node:zlib
   - Smart padded region cropper for Point-and-Ask pin attachments
   - Pixel-level visual diff: changed %, changed bounding clusters, highlighted diff PNG
+  - Durable published/ media folder so rolling workspace cache never evicts canvas item shots
+  - Workspace .stage.json visual regression suite loader & runner
         │
         ▼
   Stage Controller & Host Wiring (stage/controller.ts, host.ts)
-  - workspaceTab: URL bar, saved routes, viewport × theme matrix, pins, baseline, Watch turns
-  - items: "snap" & "diff" canvas pages published by tools
-  - tools (on-demand via plugin_load + guide.md): stage_snap, stage_diff, stage_inspect
-  - activity hook: auto-baseline on turn-started and auto-diff on turn-ended for watched workspaces
+  - workspaceTab: URL bar, multi-tab bar, custom WxH/rotate, auth profiles, emulation/mocks, flows, Watch turns
+  - items: "snap" & "diff" canvas pages with preserved media
+  - 9 MCP tools: stage_snap, stage_act, stage_diff, stage_inspect, stage_eval, stage_tree, stage_logs, stage_emulate, stage_suite
+  - activity hook: Watch turns diffs live SPA state when active, falling back to fresh navigation
         │
         ▼
   React 19 Canvas View (view/)
   - Works in both workspaceTab (place="tab") and canvas items (place="canvas")
-  - Click or drag-box Point-and-Ask pins over snapshots
+  - Live screencast Interact mode + DevTools box-model hover inspect + Pin & Ask
+  - Figma/PNG reference mockup overlay (opacity + difference blend), zoom, Copy/Save PNG
   - Split slider, magenta diff overlay, and side-by-side before/after modes
-  - Expandable console / network / a11y diagnostics drawer
+  - Full Console / Network (+ JSON payload) / A11y (+ on-canvas highlights) / Storage drawer with Ask-agent handoff
 ```
-
-## Key Engineering Choices
-
-1. **Direct CDP over Bun WebSocket**: No Playwright or Sharp installation overhead; instant plugin build and zero native binary portability issues across macOS, Linux, and Windows.
-2. **Canvas Plugin (`workspaceTab` + `items` + `tools`)**: Requires zero repo configuration files; saves full and cropped PNGs into a host-managed cache directory (`~/.mirador/stage-cache/<workspaceId>/`) and passes exact file paths + structured DOM/CSS/source details into `mirador.prompt` / `mirador.addToComposer`.
-3. **Scoped Turn Watching**: `PluginActivityEvent` carries `conversationId` without `workspaceId`. Stage links `conversationId -> workspaceId` whenever a conversation uses a Stage tool or receives pins from the Stage tab, ensuring *Watch turns* only snaps when a UI conversation is active.
-4. **Safety**: Only `http:`, `https:`, and `file:` URLs are accepted; browser navigation timeouts and image byte caps guard host memory; all browser child processes are cleaned up on idle timeout and process exit.
-
-## Planned V2 Extensions
-
-- `stage_act` scripted interactions (click, fill, hover, wait) before capture
-- Persistent per-workspace browser profile + "Open Chrome to log in" button for auth-gated local apps
-- Optional `.stage.json` route suite file in the repository for team-shared visual regression checks

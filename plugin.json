@@ -2,13 +2,13 @@
   "name": "stage",
   "title": "Stage",
   "icon": "icon.svg",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "api": 36,
   "scope": "workspace",
   "defaultWorkspaces": "chosen",
   "guide": "guide.md",
-  "tagline": "Interactive local browser, DOM-aware Point-and-Ask, and before/after visual diffs for your running web app.",
-  "description": "Browse, drive, and visually review your running local web app inside Mirador using local Chrome over CDP. Interact with live pages (click, type, scroll, navigate, keep login cookies), flip to Pin & Ask to inspect any live DOM element's selector, computed CSS, framework source hint, and cropped PNG, let agents drive multi-step flows with stage_act, and compare before/after pixel diffs with console, network, overflow, and accessibility checks.",
+  "tagline": "Live streaming local browser, DevTools console/network/eval, DOM Point-and-Ask, visual diffs, and .stage.json suites.",
+  "description": "Browse, stream, debug, and visually test your running local web app inside Mirador over direct CDP. Features isolated per-workspace auth profiles and visible Chrome OAuth/SSO login, real-time screencast frames and DevTools hover box-model inspection, full Console/Network payload & Storage drawers with one-click Ask-agent handoff, multi-tab popups, throttling and request mocking, Figma/mockup overlay comparison, and .stage.json visual regression suites alongside 9 MCP tools (stage_tree, stage_act, stage_eval, stage_logs, stage_emulate, stage_snap, stage_diff, stage_inspect, stage_suite).",
   "canvas": {
     "host": "host.ts",
     "view": "dist/view.js"

@@ -3,11 +3,17 @@ import { createRoot } from "react-dom/client";
 import type { PluginItem } from "../mirador/api.ts";
 import {
   VIEWPORT_PRESETS,
+  type A11yIssue,
+  type ConsoleEntry,
+  type HoverInspection,
+  type NetworkEntry,
+  type NetworkThrottlePreset,
   type Rect,
   type StageCanvasItemData,
   type StagePin,
   type StageShot,
   type StageTabState,
+  type StorageSnapshot,
   type ThemeMode,
 } from "../stage/model.ts";
 import { bridge, errorText, sendAction } from "./bridge.ts";
@@ -20,6 +26,15 @@ import viewStyles from "./view.css" with { type: "text" };
 const PRESET_IDS = Object.keys(VIEWPORT_PRESETS);
 
 type WorkspaceMode = "interact" | "pin" | "diff";
+type ToolDrawer = "emulate" | "flows" | "profiles" | null;
+
+interface LiveFrameReply {
+  active: boolean;
+  changed: boolean;
+  seq: number;
+  frameDataUrl?: string;
+  live?: StageTabState["live"];
+}
 
 function WorkspaceTabApp() {
   const [state, setState] = useState<StageTabState | null>(null);
@@ -31,6 +46,29 @@ function WorkspaceTabApp() {
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [drawer, setDrawer] = useState<ToolDrawer>(null);
+
+  // Live screencast state
+  const [liveStreamEnabled, setLiveStreamEnabled] = useState(true);
+  const [liveFrameUrl, setLiveFrameUrl] = useState<string | null>(null);
+  const frameSeqRef = useRef(0);
+
+  // A11y overlay state
+  const [highlightedA11yIndex, setHighlightedA11yIndex] = useState<number | null>(null);
+  const [showAllA11y, setShowAllA11y] = useState(false);
+
+  // Custom viewport input
+  const [customVp, setCustomVp] = useState("");
+
+  // Mock rule inline form
+  const [mockPattern, setMockPattern] = useState("");
+  const [mockStatus, setMockStatus] = useState("500");
+  const [mockBody, setMockBody] = useState('{"error":"Simulated failure"}');
+  const [mockBlock, setMockBlock] = useState(false);
+
+  // Profile / Flow inline inputs
+  const [newProfileName, setNewProfileName] = useState("");
+  const [newFlowName, setNewFlowName] = useState("");
 
   useEffect(() => {
     return bridge().onState((next) => {
@@ -48,12 +86,62 @@ function WorkspaceTabApp() {
     });
   }, []);
 
+  // Live CDP screencast poller — runs only in Interact mode while tab is visible and live page is active
+  const liveActive = Boolean(state?.live?.active);
+  useEffect(() => {
+    if (!liveStreamEnabled || mode !== "interact" || !liveActive || busy) {
+      return;
+    }
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const tick = async () => {
+      if (cancelled) return;
+      if (document.visibilityState !== "visible") {
+        timer = setTimeout(() => void tick(), 900);
+        return;
+      }
+      try {
+        const res = await sendAction<LiveFrameReply>({ type: "live-frame", sinceSeq: frameSeqRef.current });
+        if (cancelled) return;
+        if (res?.changed && res.frameDataUrl) {
+          frameSeqRef.current = res.seq;
+          setLiveFrameUrl(res.frameDataUrl);
+        }
+        if (res?.live?.url && !urlFocusedRef.current && res.live.url !== "about:blank") {
+          setUrlInput(res.live.url);
+        }
+      } catch {
+        // Ignore transient poll errors while browser restarts.
+      }
+      if (!cancelled) timer = setTimeout(() => void tick(), 260);
+    };
+
+    timer = setTimeout(() => void tick(), 120);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      void sendAction({ type: "live-stop-stream" }).catch(() => {});
+    };
+  }, [liveStreamEnabled, mode, liveActive, busy]);
+
+  // Clear stale live frame when switching active shot or clearing session
+  useEffect(() => {
+    if (!liveActive) {
+      setLiveFrameUrl(null);
+      frameSeqRef.current = 0;
+    }
+  }, [liveActive]);
+
   const runLive = useCallback(async (action: Record<string, unknown>) => {
     setBusy(true);
     setBannerError(null);
     try {
       const res = (await sendAction<{ shotId?: string; url?: string }>(action)) ?? {};
-      if (res.shotId) setActiveShotId(res.shotId);
+      if (res.shotId) {
+        setActiveShotId(res.shotId);
+        setLiveFrameUrl(null);
+      }
       if (res.url && !urlFocusedRef.current) setUrlInput(res.url);
     } catch (err) {
       setBannerError(errorText(err));
@@ -74,6 +162,7 @@ function WorkspaceTabApp() {
           themeMode: state?.themeMode,
           saveAsBaseline: opts.saveAsBaseline === true,
         });
+        setLiveFrameUrl(null);
       } catch (err) {
         setBannerError(errorText(err));
       } finally {
@@ -93,6 +182,27 @@ function WorkspaceTabApp() {
     const next = exists ? state.selectedViewports.filter((v) => v !== id) : [...state.selectedViewports, id];
     if (next.length === 0) return;
     await sendAction({ type: "set-config", selectedViewports: next });
+  };
+
+  const applyCustomViewport = async () => {
+    const spec = customVp.trim();
+    if (!spec) return;
+    if (state?.live?.active) {
+      await runLive({ type: "live-configure", viewport: spec });
+    } else {
+      await sendAction({ type: "set-config", selectedViewports: [spec] }).catch((e) => setBannerError(errorText(e)));
+    }
+  };
+
+  const rotateViewport = async () => {
+    const current = state?.live?.viewport ?? state?.shots[0]?.viewport;
+    if (!current) return;
+    const rotated = `${current.height}x${current.width}${current.dpr > 1 ? `@${current.dpr}` : ""}`;
+    if (state?.live?.active) {
+      await runLive({ type: "live-configure", viewport: rotated });
+    } else {
+      await sendAction({ type: "set-config", selectedViewports: [rotated] }).catch((e) => setBannerError(errorText(e)));
+    }
   };
 
   const handleThemeClick = async (themeMode: ThemeMode) => {
@@ -149,6 +259,21 @@ function WorkspaceTabApp() {
     }
   };
 
+  const handleAskDiagnostic = async (kind: "console" | "network" | "a11y", payload: ConsoleEntry | NetworkEntry | A11yIssue) => {
+    setBannerError(null);
+    try {
+      const { text } = await sendAction<{ text: string }>({
+        type: "format-diagnostic",
+        kind,
+        url: activeShot?.url ?? state?.url ?? "",
+        payload,
+      });
+      if (text?.trim()) await bridge().prompt(text);
+    } catch (err) {
+      setBannerError(errorText(err));
+    }
+  };
+
   const openOrSnapFromUrl = () => {
     if (mode === "interact") {
       void runLive({
@@ -169,11 +294,50 @@ function WorkspaceTabApp() {
     }
   };
 
+  const handleAddMock = async () => {
+    if (!mockPattern.trim()) return;
+    setBannerError(null);
+    try {
+      await sendAction({
+        type: "add-mock",
+        urlPattern: mockPattern.trim(),
+        block: mockBlock,
+        status: Number(mockStatus) || 200,
+        body: mockBody,
+      });
+      setMockPattern("");
+    } catch (err) {
+      setBannerError(errorText(err));
+    }
+  };
+
+  const handleCreateProfile = async () => {
+    if (!newProfileName.trim()) return;
+    await sendAction({ type: "switch-profile", profile: newProfileName.trim() }).catch((e) => setBannerError(errorText(e)));
+    setNewProfileName("");
+  };
+
+  const handleSaveFlow = async () => {
+    const name = newFlowName.trim();
+    if (!name) return;
+    await sendAction({
+      type: "save-flow",
+      name,
+      url: urlInput || state?.url || "",
+      steps: [],
+    }).catch((e) => setBannerError(errorText(e)));
+    setNewFlowName("");
+  };
+
   if (!state) return <div className="loading-state">Loading Stage…</div>;
 
   const isBusy = busy || state.capturing;
   const activeShot: StageShot | null = state.shots.find((s) => s.id === activeShotId) ?? state.shots[0] ?? null;
   const activeDiff = activeShot ? state.diffs.find((d) => d.shotId === activeShot.id) ?? state.diffs[0] ?? null : state.diffs[0] ?? null;
+
+  const activeMockCount = state.emulation.mocks.filter((m) => m.enabled !== false).length;
+  const emulationActive = state.emulation.throttle !== "online" || state.emulation.reducedMotion || activeMockCount > 0;
+  const liveTabs = state.live?.tabs ?? [];
 
   return (
     <div className="stage-shell">
@@ -249,6 +413,16 @@ function WorkspaceTabApp() {
           >
             Baseline{state.baselineCount > 0 ? ` (${state.baselineCount})` : ""}
           </button>
+          <button
+            type="button"
+            className="btn-icon"
+            disabled={!urlInput.trim()}
+            onClick={() => bridge().openLink(urlInput.trim())}
+            title="Open current URL in your default browser"
+            aria-label="Open in browser"
+          >
+            ↗
+          </button>
         </div>
 
         <div className="controls-row">
@@ -278,6 +452,26 @@ function WorkspaceTabApp() {
             })}
           </div>
 
+          <div className="vp-custom">
+            <input
+              type="text"
+              className="vp-input mono"
+              placeholder="WxH"
+              value={customVp}
+              onChange={(e) => setCustomVp(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void applyCustomViewport();
+                }
+              }}
+              aria-label="Custom viewport WxH"
+            />
+            <button type="button" className="btn-icon btn-icon-sm" disabled={isBusy || !activeShot} onClick={() => void rotateViewport()} title="Rotate viewport (swap width & height)">
+              ⟲
+            </button>
+          </div>
+
           <div className="seg-group" aria-label="Theme">
             {(["light", "dark", "both"] as const).map((tm) => {
               const active =
@@ -292,6 +486,15 @@ function WorkspaceTabApp() {
 
           <button
             type="button"
+            className={`btn-toggle ${liveStreamEnabled ? "active" : ""}`}
+            onClick={() => setLiveStreamEnabled((v) => !v)}
+            title="Stream live browser repaints (HMR, spinners, animations) automatically in Interact mode"
+          >
+            {liveStreamEnabled ? "● Live" : "○ Live"}
+          </button>
+
+          <button
+            type="button"
             className={`btn-toggle ${state.watchTurns ? "active" : ""}`}
             onClick={() => void toggleWatchTurns()}
             title="Automatically capture before/after diffs across agent turns"
@@ -299,17 +502,32 @@ function WorkspaceTabApp() {
             Watch turns
           </button>
 
-          {state.live?.active && (
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              disabled={isBusy}
-              onClick={() => void runLive({ type: "live-clear" })}
-              title="Clear cookies, localStorage, and close the live browser session"
-            >
-              Clear session
-            </button>
-          )}
+          <button
+            type="button"
+            className={`btn-toggle ${drawer === "emulate" || emulationActive ? "active" : ""}`}
+            onClick={() => setDrawer((d) => (d === "emulate" ? null : "emulate"))}
+            title="Network throttling, reduced motion, and request mocking"
+          >
+            Emulate{emulationActive ? ` (${activeMockCount + (state.emulation.throttle !== "online" ? 1 : 0) + (state.emulation.reducedMotion ? 1 : 0)})` : ""}
+          </button>
+
+          <button
+            type="button"
+            className={`btn-toggle ${drawer === "flows" ? "active" : ""}`}
+            onClick={() => setDrawer((d) => (d === "flows" ? null : "flows"))}
+            title="Saved multi-step flows and .stage.json visual regression suite"
+          >
+            Flows{state.flows.length > 0 ? ` (${state.flows.length})` : ""}
+          </button>
+
+          <button
+            type="button"
+            className={`btn-toggle ${drawer === "profiles" || state.activeProfile !== "default" ? "active" : ""}`}
+            onClick={() => setDrawer((d) => (d === "profiles" ? null : "profiles"))}
+            title="Auth session profiles and visible Chrome login for OAuth/SSO/2FA"
+          >
+            Auth: {state.activeProfile}
+          </button>
 
           {state.browser.available && (
             <span className="browser-chip">
@@ -318,6 +536,291 @@ function WorkspaceTabApp() {
             </span>
           )}
         </div>
+
+        {/* Multi-tab strip (shown when popups or multiple tabs exist) */}
+        {liveTabs.length > 1 && (
+          <div className="browser-tabs-row">
+            {liveTabs.map((tab, idx) => (
+              <div key={tab.targetId} className={`browser-tab-chip ${tab.active ? "active" : ""}`}>
+                <button
+                  type="button"
+                  className="route-btn"
+                  disabled={isBusy}
+                  onClick={() => void runLive({ type: "live-switch-tab", targetId: tab.targetId })}
+                  title={tab.url}
+                >
+                  {tab.title || tab.url || `Tab ${idx + 1}`}
+                </button>
+                <button
+                  type="button"
+                  className="route-x"
+                  disabled={isBusy}
+                  aria-label={`Close tab ${tab.title || idx + 1}`}
+                  onClick={() => void runLive({ type: "live-close-tab", targetId: tab.targetId })}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              disabled={isBusy}
+              onClick={() => void runLive({ type: "live-new-tab" })}
+              title="Open new browser tab"
+            >
+              + Tab
+            </button>
+          </div>
+        )}
+
+        {/* Collapsible Auth / Profiles & Visible Chrome login drawer */}
+        {drawer === "profiles" && (
+          <div className="sub-panel">
+            <div className="sub-panel-row">
+              <strong>Profile:</strong>
+              {state.profiles.map((p) => (
+                <div key={p} className={`route-chip ${p === state.activeProfile ? "active" : ""}`}>
+                  <button
+                    type="button"
+                    className="route-btn"
+                    onClick={() => void sendAction({ type: "switch-profile", profile: p }).catch((e) => setBannerError(errorText(e)))}
+                  >
+                    {p}
+                  </button>
+                  {p !== "default" && (
+                    <button
+                      type="button"
+                      className="route-x"
+                      aria-label={`Delete profile ${p}`}
+                      onClick={() => void sendAction({ type: "delete-profile", profile: p }).catch((e) => setBannerError(errorText(e)))}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              ))}
+              <input
+                type="text"
+                className="inline-input"
+                placeholder="New profile (e.g. admin)"
+                value={newProfileName}
+                onChange={(e) => setNewProfileName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleCreateProfile();
+                  }
+                }}
+              />
+              <button type="button" className="btn-secondary btn-xs" onClick={() => void handleCreateProfile()}>
+                Add
+              </button>
+              <span className="sub-spacer" />
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                disabled={isBusy || !state.browser.available}
+                onClick={() => void sendAction({ type: "open-visible-chrome", url: urlInput }).catch((e) => setBannerError(errorText(e)))}
+                title="Open visible Chrome on this workspace's profile to complete OAuth, SSO, passkeys, or 2FA"
+              >
+                Log in with Chrome
+              </button>
+              {state.live?.active && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  disabled={isBusy}
+                  onClick={() => void runLive({ type: "live-clear" })}
+                >
+                  Clear cookies
+                </button>
+              )}
+              {state.live?.active && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  disabled={isBusy}
+                  onClick={() => void runLive({ type: "live-new-tab" })}
+                >
+                  + New tab
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Collapsible Emulation & Request Mocking drawer */}
+        {drawer === "emulate" && (
+          <div className="sub-panel">
+            <div className="sub-panel-row">
+              <strong>Network:</strong>
+              <div className="seg-group seg-xs">
+                {(["online", "fast-3g", "slow-3g", "offline"] as NetworkThrottlePreset[]).map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className={state.emulation.throttle === preset ? "active" : ""}
+                    onClick={() => void sendAction({ type: "set-emulation", throttle: preset }).catch((e) => setBannerError(errorText(e)))}
+                  >
+                    {preset === "online" ? "Online" : preset === "fast-3g" ? "Fast 3G" : preset === "slow-3g" ? "Slow 3G" : "Offline"}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className={`btn-toggle btn-xs ${state.emulation.reducedMotion ? "active" : ""}`}
+                onClick={() =>
+                  void sendAction({ type: "set-emulation", reducedMotion: !state.emulation.reducedMotion }).catch((e) => setBannerError(errorText(e)))
+                }
+              >
+                Reduced motion
+              </button>
+            </div>
+
+            <div className="sub-panel-row">
+              <strong>Mock route:</strong>
+              <input
+                type="text"
+                className="inline-input mono"
+                placeholder="URL pattern (e.g. */api/orders*)"
+                value={mockPattern}
+                onChange={(e) => setMockPattern(e.target.value)}
+              />
+              <label className="inline-check">
+                <input type="checkbox" checked={mockBlock} onChange={(e) => setMockBlock(e.target.checked)} />
+                Block
+              </label>
+              {!mockBlock && (
+                <>
+                  <input
+                    type="text"
+                    className="inline-input-sm mono"
+                    placeholder="500"
+                    value={mockStatus}
+                    onChange={(e) => setMockStatus(e.target.value)}
+                    aria-label="Mock HTTP status"
+                  />
+                  <input
+                    type="text"
+                    className="inline-input mono"
+                    placeholder='{"error":"boom"}'
+                    value={mockBody}
+                    onChange={(e) => setMockBody(e.target.value)}
+                    aria-label="Mock response body"
+                  />
+                </>
+              )}
+              <button type="button" className="btn-secondary btn-xs" onClick={() => void handleAddMock()}>
+                Add mock
+              </button>
+            </div>
+
+            {state.emulation.mocks.length > 0 && (
+              <div className="mock-list">
+                {state.emulation.mocks.map((m) => (
+                  <div key={m.id} className={`mock-chip ${m.enabled === false ? "disabled" : ""}`}>
+                    <button
+                      type="button"
+                      className="route-btn mono"
+                      onClick={() => void sendAction({ type: "toggle-mock", mockId: m.id })}
+                      title="Click to toggle mock"
+                    >
+                      {m.enabled === false ? "○ " : "● "}
+                      {m.urlPattern} → {m.block ? "BLOCK" : `HTTP ${m.status ?? 200}`}
+                    </button>
+                    <button
+                      type="button"
+                      className="route-x"
+                      onClick={() => void sendAction({ type: "remove-mock", mockId: m.id })}
+                      aria-label={`Remove mock ${m.urlPattern}`}
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Collapsible Saved Flows & .stage.json Suite drawer */}
+        {drawer === "flows" && (
+          <div className="sub-panel">
+            <div className="sub-panel-row">
+              <strong>Flows{state.hasSuiteConfig ? " (.stage.json detected)" : ""}:</strong>
+              <input
+                type="text"
+                className="inline-input"
+                placeholder="Save current URL as flow…"
+                value={newFlowName}
+                onChange={(e) => setNewFlowName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleSaveFlow();
+                  }
+                }}
+              />
+              <button type="button" className="btn-secondary btn-xs" disabled={!newFlowName.trim()} onClick={() => void handleSaveFlow()}>
+                Save flow
+              </button>
+              {state.flows.length > 0 && (
+                <>
+                  <span className="sub-spacer" />
+                  <button
+                    type="button"
+                    className="btn-primary btn-xs"
+                    disabled={isBusy}
+                    onClick={() => void runLive({ type: "run-suite" })}
+                  >
+                    Run all ({state.flows.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-xs"
+                    disabled={isBusy}
+                    onClick={() => void runLive({ type: "run-suite", saveAsBaseline: true })}
+                  >
+                    Update baselines
+                  </button>
+                </>
+              )}
+            </div>
+            {state.flows.length > 0 ? (
+              <div className="mock-list">
+                {state.flows.map((flow) => (
+                  <div key={flow.id} className="route-chip">
+                    <button
+                      type="button"
+                      className="route-btn"
+                      disabled={isBusy}
+                      onClick={() => void runLive({ type: "run-flow", flowId: flow.id })}
+                      title={`Run flow "${flow.name}" (${flow.steps.length} steps)`}
+                    >
+                      ▶ {flow.name}
+                      {flow.source === "config" ? " · .stage.json" : ""}
+                    </button>
+                    {flow.source !== "config" && (
+                      <button
+                        type="button"
+                        className="route-x"
+                        onClick={() => void sendAction({ type: "remove-flow", flowId: flow.id })}
+                        aria-label={`Remove flow ${flow.name}`}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="muted-text">
+                Save key routes here or add a <code>.stage.json</code> file in your workspace root with multi-step flows for 1-click visual regression checks.
+              </div>
+            )}
+          </div>
+        )}
 
         {state.routes.length > 0 && (
           <div className="routes-row">
@@ -348,6 +851,22 @@ function WorkspaceTabApp() {
         )}
       </header>
 
+      {state.visibleChrome?.open && (
+        <div className="info-banner">
+          <span>
+            Visible Chrome is open on profile <strong>{state.visibleChrome.profile}</strong> — finish logging in (OAuth/SSO/2FA), then close Chrome or reconnect Stage.
+          </span>
+          <button
+            type="button"
+            className="btn-primary btn-xs"
+            disabled={isBusy}
+            onClick={() => void runLive({ type: "reconnect-visible-chrome" })}
+          >
+            Reconnect Stage
+          </button>
+        </div>
+      )}
+
       {!state.browser.available && <div className="error-banner">{state.browser.error}</div>}
       {bannerError && (
         <div className="error-banner">
@@ -368,7 +887,10 @@ function WorkspaceTabApp() {
                 key={shot.id}
                 type="button"
                 className={`shot-tab ${activeShot?.id === shot.id ? "active" : ""}`}
-                onClick={() => setActiveShotId(shot.id)}
+                onClick={() => {
+                  setActiveShotId(shot.id);
+                  setHighlightedA11yIndex(null);
+                }}
               >
                 <span>
                   {shot.id.startsWith("live-") ? "● " : ""}
@@ -386,19 +908,32 @@ function WorkspaceTabApp() {
         <main className="stage-main">
           {!activeShot ? (
             <div className="welcome-empty">
-              <h2>Interactive browser &amp; visual review for your running web app</h2>
+              <h2>Interactive browser, DevTools &amp; visual QA for your running web app</h2>
               <p>
-                Enter a local URL above (such as <code>http://localhost:5173</code>) and click <strong>Open</strong> to browse it live in{" "}
-                <strong>Interact</strong> mode — click links, fill forms, open modals, and log in with persistent cookies.
+                Enter a local URL above (such as <code>http://localhost:5173</code>) and click <strong>Open</strong> to stream it live in{" "}
+                <strong>Interact</strong> mode — click, drag, right-click, use keyboard shortcuts, inspect full Console &amp; Network payloads, or sign in with <strong>Auth → Log in with Chrome</strong>.
               </p>
               <p>
-                Flip to <strong>Pin &amp; Ask</strong> anytime to click or drag on the exact live DOM state and send selector, CSS, component source, and cropped screenshots straight to your agent.
+                Flip to <strong>Pin &amp; Ask</strong> anytime to hover-inspect live DOM box models and send selector, CSS, component source, and cropped PNGs straight to your agent.
               </p>
             </div>
           ) : mode === "diff" && activeDiff ? (
             <>
               <DiffViewer diff={activeDiff} />
-              <DiagnosticsDrawer shot={activeShot} />
+              <DiagnosticsDrawer
+                shot={activeShot}
+                highlightedA11yIndex={highlightedA11yIndex}
+                showAllA11y={showAllA11y}
+                onHighlightA11y={setHighlightedA11yIndex}
+                onToggleShowAllA11y={() => setShowAllA11y((v) => !v)}
+                onAskAgent={(k, p) => void handleAskDiagnostic(k, p)}
+                onLoadNetworkBody={async (requestId) => {
+                  const res = await sendAction<{ body: string | null }>({ type: "get-network-body", requestId });
+                  return res?.body ?? null;
+                }}
+                onLoadStorage={() => sendAction<StorageSnapshot | null>({ type: "get-storage" })}
+                onClearDiagnostics={() => void sendAction({ type: "clear-diagnostics" })}
+              />
             </>
           ) : (
             <>
@@ -409,15 +944,39 @@ function WorkspaceTabApp() {
                 busy={isBusy}
                 mode={mode === "interact" ? "interact" : "pin"}
                 live={state.live}
+                liveFrameUrl={activeShot.id === state.shots[0]?.id ? liveFrameUrl : null}
+                streaming={liveStreamEnabled && mode === "interact" && liveActive}
+                highlightedA11yIndex={highlightedA11yIndex}
+                showAllA11y={showAllA11y}
                 onSelectPin={setSelectedPinId}
                 onPinPoint={(shotId, x, y) => void handlePinPoint(shotId, x, y)}
                 onPinBox={(shotId, box) => void handlePinBox(shotId, box)}
-                onInteractClick={(x, y) => void runLive({ type: "live-click", x, y })}
+                onHoverInspect={
+                  liveActive && activeShot.id === state.shots[0]?.id
+                    ? (x, y) => sendAction<HoverInspection | null>({ type: "live-hover-inspect", x, y })
+                    : undefined
+                }
+                onInteractClick={(x, y, opts) => void runLive({ type: "live-click", x, y, ...opts })}
+                onInteractDrag={(fromX, fromY, toX, toY) => void runLive({ type: "live-drag", fromX, fromY, toX, toY })}
+                onInteractMoveSilent={(x, y) => void sendAction({ type: "live-move-silent", x, y }).catch(() => {})}
                 onInteractType={(text) => void runLive({ type: "live-type", text })}
-                onInteractPress={(key) => void runLive({ type: "live-press", key })}
+                onInteractPress={(key, modifiers) => void runLive({ type: "live-press", key, modifiers })}
                 onInteractScroll={(deltaX, deltaY, x, y) => void runLive({ type: "live-scroll", deltaX, deltaY, x, y })}
               />
-              <DiagnosticsDrawer shot={activeShot} />
+              <DiagnosticsDrawer
+                shot={activeShot}
+                highlightedA11yIndex={highlightedA11yIndex}
+                showAllA11y={showAllA11y}
+                onHighlightA11y={setHighlightedA11yIndex}
+                onToggleShowAllA11y={() => setShowAllA11y((v) => !v)}
+                onAskAgent={(k, p) => void handleAskDiagnostic(k, p)}
+                onLoadNetworkBody={async (requestId) => {
+                  const res = await sendAction<{ body: string | null }>({ type: "get-network-body", requestId });
+                  return res?.body ?? null;
+                }}
+                onLoadStorage={() => sendAction<StorageSnapshot | null>({ type: "get-storage" })}
+                onClearDiagnostics={() => void sendAction({ type: "clear-diagnostics" })}
+              />
             </>
           )}
         </main>
@@ -425,7 +984,7 @@ function WorkspaceTabApp() {
         <PinInspector
           pins={state.pins}
           selectedPinId={selectedPinId}
-          canOpenInEditor={false}
+          canOpenInEditor={true}
           canStartConversation={true}
           canAddToComposer={true}
           sending={sending}
@@ -436,7 +995,7 @@ function WorkspaceTabApp() {
           onSendToChat={() => void sendPinsWith("prompt")}
           onAddToComposer={() => void sendPinsWith("composer")}
           onStartConversation={() => void sendPinsWith("conversation")}
-          onOpenSource={() => {}}
+          onOpenSource={(file, line) => void sendAction({ type: "open-source", file, line }).catch((e) => setBannerError(errorText(e)))}
         />
       </div>
     </div>
@@ -451,6 +1010,8 @@ function CanvasItemApp() {
   const [pinning, setPinning] = useState(false);
   const [sending, setSending] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [highlightedA11yIndex, setHighlightedA11yIndex] = useState<number | null>(null);
+  const [showAllA11y, setShowAllA11y] = useState(false);
 
   useEffect(() => {
     return bridge().onItem((next) => {
@@ -517,11 +1078,23 @@ function CanvasItemApp() {
     }
   };
 
+  const handleAskDiagnostic = async (kind: "console" | "network" | "a11y", payload: ConsoleEntry | NetworkEntry | A11yIssue) => {
+    setBannerError(null);
+    try {
+      await sendAction({ type: "send-diagnostic", kind, payload });
+    } catch (err) {
+      setBannerError(errorText(err));
+    }
+  };
+
   return (
     <div className="stage-shell">
       <header className="toolbar">
         <div className="controls-row">
           <strong className="item-url mono">{data.url}</strong>
+          <button type="button" className="btn-icon btn-icon-sm" onClick={() => bridge().openLink(data.url)} title="Open URL in browser">
+            ↗
+          </button>
           {diffs.length > 0 && (
             <div className="seg-group">
               <button type="button" className={viewMode === "diff" ? "active" : ""} onClick={() => setViewMode("diff")}>
@@ -553,7 +1126,10 @@ function CanvasItemApp() {
                 key={shot.id}
                 type="button"
                 className={`shot-tab ${activeShot?.id === shot.id ? "active" : ""}`}
-                onClick={() => setActiveShotId(shot.id)}
+                onClick={() => {
+                  setActiveShotId(shot.id);
+                  setHighlightedA11yIndex(null);
+                }}
               >
                 <span>
                   {shot.viewport.label} · {shot.theme}
@@ -570,7 +1146,20 @@ function CanvasItemApp() {
           {viewMode === "diff" && activeDiff ? (
             <>
               <DiffViewer diff={activeDiff} />
-              {activeShot && <DiagnosticsDrawer shot={activeShot} />}
+              {activeShot && (
+                <DiagnosticsDrawer
+                  shot={activeShot}
+                  highlightedA11yIndex={highlightedA11yIndex}
+                  showAllA11y={showAllA11y}
+                  onHighlightA11y={setHighlightedA11yIndex}
+                  onToggleShowAllA11y={() => setShowAllA11y((v) => !v)}
+                  onAskAgent={(k, p) => void handleAskDiagnostic(k, p)}
+                  onLoadNetworkBody={async (requestId) => {
+                    const res = await sendAction<{ body: string | null }>({ type: "get-network-body", requestId });
+                    return res?.body ?? null;
+                  }}
+                />
+              )}
             </>
           ) : activeShot ? (
             <>
@@ -580,11 +1169,24 @@ function CanvasItemApp() {
                 selectedPinId={selectedPinId}
                 busy={pinning}
                 mode="pin"
+                highlightedA11yIndex={highlightedA11yIndex}
+                showAllA11y={showAllA11y}
                 onSelectPin={setSelectedPinId}
                 onPinPoint={(shotId, x, y) => void handlePinPoint(shotId, x, y)}
                 onPinBox={(shotId, box) => void handlePinBox(shotId, box)}
               />
-              <DiagnosticsDrawer shot={activeShot} />
+              <DiagnosticsDrawer
+                shot={activeShot}
+                highlightedA11yIndex={highlightedA11yIndex}
+                showAllA11y={showAllA11y}
+                onHighlightA11y={setHighlightedA11yIndex}
+                onToggleShowAllA11y={() => setShowAllA11y((v) => !v)}
+                onAskAgent={(k, p) => void handleAskDiagnostic(k, p)}
+                onLoadNetworkBody={async (requestId) => {
+                  const res = await sendAction<{ body: string | null }>({ type: "get-network-body", requestId });
+                  return res?.body ?? null;
+                }}
+              />
             </>
           ) : (
             <div className="empty-card">No screenshots attached.</div>

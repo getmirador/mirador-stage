@@ -1,4 +1,4 @@
-import type { A11yIssue, ElementInspection, Rect } from "./model.ts";
+import type { A11yIssue, AriaTreeNode, ElementInspection, HoverInspection, Rect } from "./model.ts";
 
 export interface PageAuditResult {
   title: string;
@@ -110,6 +110,29 @@ function stageContrast(fg, bg) {
   const l1 = stageLuminance(fg);
   const l2 = stageLuminance(bg);
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+function stageBoxModel(el, r, cs) {
+  const px = (v) => {
+    const n = parseFloat(v);
+    return Number.isFinite(n) ? Math.round(n) : 0;
+  };
+  const margin = { top: px(cs.marginTop), right: px(cs.marginRight), bottom: px(cs.marginBottom), left: px(cs.marginLeft) };
+  const border = { top: px(cs.borderTopWidth), right: px(cs.borderRightWidth), bottom: px(cs.borderBottomWidth), left: px(cs.borderLeftWidth) };
+  const padding = { top: px(cs.paddingTop), right: px(cs.paddingRight), bottom: px(cs.paddingBottom), left: px(cs.paddingLeft) };
+  const contentW = Math.max(0, Math.round(r.width) - border.left - border.right - padding.left - padding.right);
+  const contentH = Math.max(0, Math.round(r.height) - border.top - border.bottom - padding.top - padding.bottom);
+  return { margin, border, padding, content: { width: contentW, height: contentH } };
+}
+
+function stageDeepElementFromPoint(x, y) {
+  let el = document.elementFromPoint(x, y);
+  while (el && el.shadowRoot) {
+    const inner = el.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === el) break;
+    el = inner;
+  }
+  return el;
 }
 
 function stageComponentHint(el) {
@@ -267,16 +290,6 @@ export function buildInspectExpression(target: InspectTarget): string {
   return `((target) => {
     ${SHARED_DOM_HELPERS}
 
-    function deepElementFromPoint(x, y) {
-      let el = document.elementFromPoint(x, y);
-      while (el && el.shadowRoot) {
-        const inner = el.shadowRoot.elementFromPoint(x, y);
-        if (!inner || inner === el) break;
-        el = inner;
-      }
-      return el;
-    }
-
     function bestElementInBox(box) {
       const cx = box.x + box.width / 2;
       const cy = box.y + box.height / 2;
@@ -300,7 +313,7 @@ export function buildInspectExpression(target: InspectTarget): string {
           best = el;
         }
       }
-      return bestScore >= 0.18 ? best : deepElementFromPoint(cx, cy);
+      return bestScore >= 0.18 ? best : stageDeepElementFromPoint(cx, cy);
     }
 
     let el = null;
@@ -310,7 +323,7 @@ export function buildInspectExpression(target: InspectTarget): string {
       matchCount = list.length;
       el = list[0] || null;
     } else if (target.kind === "point") {
-      el = deepElementFromPoint(target.x, target.y);
+      el = stageDeepElementFromPoint(target.x, target.y);
     } else {
       el = bestElementInBox(target.box);
     }
@@ -345,10 +358,165 @@ export function buildInspectExpression(target: InspectTarget): string {
         height: Math.round(r.height),
       },
       styles,
+      boxModel: stageBoxModel(el, r, cs),
       component: stageComponentHint(el),
       matchCount,
     };
   })(${JSON.stringify(target)})`;
+}
+
+/** Fast DOM hit-test for real-time DevTools-style hover overlays in Pin & Ask mode. */
+export function buildHoverInspectExpression(x: number, y: number): string {
+  return `((x, y) => {
+    ${SHARED_DOM_HELPERS}
+    const el = stageDeepElementFromPoint(x, y);
+    if (!el || el.nodeType !== 1) return null;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return {
+      selector: stageSelectorFor(el),
+      tag: el.tagName.toLowerCase(),
+      rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+      boxModel: stageBoxModel(el, r, cs),
+      accessibleName: stageAccessibleName(el) || undefined,
+      component: stageComponentHint(el),
+    };
+  })(${JSON.stringify(x)}, ${JSON.stringify(y)})`;
+}
+
+/** Extracts a compact semantic / accessibility tree with selectors so agents can inspect and target controls accurately. */
+export function buildAriaTreeExpression(options: { rootSelector?: string; interactiveOnly?: boolean; maxNodes?: number } = {}): string {
+  return `((opts) => {
+    ${SHARED_DOM_HELPERS}
+    const maxNodes = Math.min(400, Math.max(20, opts.maxNodes || 180));
+    const interactiveOnly = opts.interactiveOnly === true;
+    const root = opts.rootSelector ? document.querySelector(opts.rootSelector) : (document.body || document.documentElement);
+    if (!root) return [];
+
+    const IMPLICIT_ROLES = {
+      a: (el) => el.hasAttribute("href") ? "link" : null,
+      button: () => "button",
+      input: (el) => {
+        const t = (el.getAttribute("type") || "text").toLowerCase();
+        if (t === "hidden") return null;
+        if (t === "checkbox") return "checkbox";
+        if (t === "radio") return "radio";
+        if (t === "submit" || t === "button" || t === "reset") return "button";
+        if (t === "range") return "slider";
+        if (t === "search") return "searchbox";
+        return "textbox";
+      },
+      textarea: () => "textbox",
+      select: () => "combobox",
+      option: () => "option",
+      form: () => "form",
+      main: () => "main",
+      nav: () => "navigation",
+      header: () => "banner",
+      footer: () => "contentinfo",
+      aside: () => "complementary",
+      section: (el) => (el.getAttribute("aria-label") || el.getAttribute("aria-labelledby")) ? "region" : null,
+      dialog: () => "dialog",
+      img: (el) => el.getAttribute("alt") ? "img" : null,
+      h1: () => "heading",
+      h2: () => "heading",
+      h3: () => "heading",
+      h4: () => "heading",
+      h5: () => "heading",
+      h6: () => "heading",
+      table: () => "table",
+      summary: () => "button",
+      ul: () => "list",
+      ol: () => "list",
+      li: () => "listitem",
+    };
+
+    const INTERACTIVE_ROLES = new Set([
+      "button", "link", "textbox", "searchbox", "checkbox", "radio", "combobox",
+      "slider", "switch", "tab", "menuitem", "menuitemcheckbox", "menuitemradio", "option",
+    ]);
+
+    const LANDMARK_ROLES = new Set([
+      "main", "navigation", "banner", "contentinfo", "complementary", "region",
+      "dialog", "alertdialog", "form", "tablist", "menu", "toolbar", "table",
+    ]);
+
+    let count = 0;
+
+    function isVisible(el) {
+      const cs = getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
+      if (el.getAttribute("aria-hidden") === "true") return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    }
+
+    function roleOf(el) {
+      const explicit = el.getAttribute("role");
+      if (explicit && explicit !== "none" && explicit !== "presentation") return explicit.trim().toLowerCase();
+      const tag = el.tagName.toLowerCase();
+      const fn = IMPLICIT_ROLES[tag];
+      return fn ? fn(el) : null;
+    }
+
+    function walk(el, depth) {
+      if (count >= maxNodes || depth > 14) return [];
+      const out = [];
+      for (const child of el.children) {
+        if (count >= maxNodes) break;
+        const tag = child.tagName.toLowerCase();
+        if (tag === "script" || tag === "style" || tag === "noscript" || tag === "svg") continue;
+        if (!isVisible(child)) continue;
+
+        const role = roleOf(child);
+        const isInteractive = role ? INTERACTIVE_ROLES.has(role) : false;
+        const isLandmark = role ? LANDMARK_ROLES.has(role) : false;
+        const isHeading = role === "heading";
+        const include = interactiveOnly
+          ? isInteractive
+          : Boolean(role && (isInteractive || isLandmark || isHeading || role === "img" || role === "alert" || role === "status"));
+
+        const nested = walk(child, depth + 1);
+
+        if (include) {
+          count++;
+          const r = child.getBoundingClientRect();
+          const node = {
+            role,
+            tag,
+            selector: stageSelectorFor(child),
+            rect: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+          };
+          const name = stageAccessibleName(child);
+          if (name && (!isLandmark || child.getAttribute("aria-label") || child.getAttribute("aria-labelledby"))) {
+            node.name = name;
+          }
+          if ("value" in child && (tag === "input" || tag === "textarea" || tag === "select")) {
+            const inputType = (child.getAttribute("type") || "").toLowerCase();
+            if (inputType !== "password") {
+              node.value = String(child.value || "").slice(0, 80);
+            }
+          }
+          if (role === "checkbox" || role === "radio" || role === "switch") {
+            const ariaChecked = child.getAttribute("aria-checked");
+            node.checked = ariaChecked ? ariaChecked === "true" : Boolean(child.checked);
+          }
+          if (child.disabled || child.getAttribute("aria-disabled") === "true") node.disabled = true;
+          const expanded = child.getAttribute("aria-expanded");
+          if (expanded === "true" || expanded === "false") node.expanded = expanded === "true";
+          if (isHeading && /^h[1-6]$/.test(tag)) node.level = Number(tag[1]);
+          if (tag === "a" && child.getAttribute("href")) node.href = child.getAttribute("href").slice(0, 120);
+          if (nested.length > 0) node.children = nested;
+          out.push(node);
+        } else if (nested.length > 0) {
+          out.push(...nested);
+        }
+      }
+      return out;
+    }
+
+    return walk(root, 0);
+  })(${JSON.stringify(options)})`;
 }
 
 export function isPageAuditResult(value: unknown): value is PageAuditResult {
@@ -357,4 +525,12 @@ export function isPageAuditResult(value: unknown): value is PageAuditResult {
 
 export function isElementInspection(value: unknown): value is ElementInspection {
   return typeof value === "object" && value !== null && "selector" in value && "rect" in value;
+}
+
+export function isHoverInspection(value: unknown): value is HoverInspection {
+  return typeof value === "object" && value !== null && "selector" in value && "rect" in value;
+}
+
+export function isAriaTreeNodes(value: unknown): value is AriaTreeNode[] {
+  return Array.isArray(value);
 }

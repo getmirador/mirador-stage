@@ -118,6 +118,46 @@ function findPlaywrightChromium(env: Record<string, string | undefined>): string
   return null;
 }
 
+/** Launches a visible (headed) Chromium window against the exact same persistent profile for OAuth/SSO/2FA logins. */
+export function launchVisibleChrome(profileDir: string, url: string): {
+  proc: Bun.Subprocess<"ignore", "ignore", "ignore">;
+  close: () => Promise<void>;
+} {
+  const info = discoverBrowser();
+  if (!info.available || !info.executablePath) {
+    throw new Error(info.error ?? "No local Chromium browser available.");
+  }
+  if (basename(info.executablePath).includes("headless-shell")) {
+    throw new Error("The discovered Chromium binary is headless-shell only. Install Google Chrome or Chromium to open a visible login window.");
+  }
+  mkdirSync(profileDir, { recursive: true });
+  const proc = Bun.spawn(
+    [
+      info.executablePath,
+      `--user-data-dir=${profileDir}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      url || "about:blank",
+    ],
+    {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    },
+  );
+  return {
+    proc,
+    close: async () => {
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        // Already exited.
+      }
+      await raceTimeout(proc.exited.catch(() => 0), 3000);
+    },
+  };
+}
+
 /** Direct CDP client speaking JSON-RPC over Bun's native WebSocket to a locally spawned headless Chromium. */
 export class CdpClient {
   private nextId = 1;
@@ -224,10 +264,21 @@ export class CdpClient {
 }
 
 export interface ManagedPage {
+  targetId: string;
   sessionId: string;
   send<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<T>;
   on(method: string, handler: CdpEventHandler): () => void;
+  detach(): Promise<void>;
   close(): Promise<void>;
+}
+
+export interface TargetInfo {
+  targetId: string;
+  type: string;
+  title: string;
+  url: string;
+  openerId?: string;
+  browserContextId?: string;
 }
 
 /** Manages one lazily-launched headless Chromium process with idle shutdown and optional persistent browser profile. */
@@ -239,13 +290,17 @@ export class CdpBrowserPool {
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private activePages = 0;
 
-  constructor(private readonly persistentProfileDir?: string) {
+  constructor(readonly persistentProfileDir?: string) {
     process.once("exit", () => {
       this.killSync();
     });
   }
 
-  async openPage(options: { persistent?: boolean } = {}): Promise<ManagedPage> {
+  get isRunning(): boolean {
+    return this.client?.isOpen === true || this.proc !== null;
+  }
+
+  async openPage(options: { persistent?: boolean; url?: string } = {}): Promise<ManagedPage> {
     this.clearIdleTimer();
     const client = await this.ensureClient();
     let browserContextId: string | undefined;
@@ -256,9 +311,45 @@ export class CdpBrowserPool {
       browserContextId = created.browserContextId;
     }
     const { targetId } = await client.send<{ targetId: string }>("Target.createTarget", {
-      url: "about:blank",
+      url: options.url ?? "about:blank",
       ...(browserContextId ? { browserContextId } : {}),
     });
+    return this.attachPage(client, targetId, browserContextId);
+  }
+
+  async attachExistingTarget(targetId: string): Promise<ManagedPage> {
+    this.clearIdleTimer();
+    const client = await this.ensureClient();
+    return this.attachPage(client, targetId, undefined, false);
+  }
+
+  async enableTargetDiscovery(): Promise<void> {
+    const client = await this.ensureClient();
+    await client.send("Target.setDiscoverTargets", { discover: true }).catch(() => {});
+  }
+
+  async listPageTargets(): Promise<TargetInfo[]> {
+    if (!this.client?.isOpen) return [];
+    const res = await this.client.send<{ targetInfos?: TargetInfo[] }>("Target.getTargets").catch(() => ({ targetInfos: [] }));
+    return (res.targetInfos ?? []).filter((t) => t.type === "page");
+  }
+
+  async closeTarget(targetId: string): Promise<void> {
+    if (!this.client?.isOpen) return;
+    await this.client.send("Target.closeTarget", { targetId }, undefined, 3000).catch(() => {});
+  }
+
+  onBrowserEvent(method: string, handler: CdpEventHandler): () => void {
+    if (!this.client?.isOpen) return () => {};
+    return this.client.on(method, handler);
+  }
+
+  private async attachPage(
+    client: CdpClient,
+    targetId: string,
+    browserContextId?: string,
+    closeTargetOnClose = true,
+  ): Promise<ManagedPage> {
     const { sessionId } = await client.send<{ sessionId: string }>("Target.attachToTarget", {
       targetId,
       flatten: true,
@@ -269,6 +360,7 @@ export class CdpBrowserPool {
     const unsubs: (() => void)[] = [];
 
     return {
+      targetId,
       sessionId,
       send: <T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number) =>
         client.send<T>(method, params, sessionId, timeoutMs),
@@ -277,13 +369,30 @@ export class CdpBrowserPool {
         unsubs.push(off);
         return off;
       },
+      detach: async () => {
+        if (closed) return;
+        closed = true;
+        for (const off of unsubs) off();
+        try {
+          if (client.isOpen) {
+            await client.send("Target.detachFromTarget", { sessionId }, undefined, 2000).catch(() => {});
+          }
+        } finally {
+          this.activePages = Math.max(0, this.activePages - 1);
+          if (this.activePages === 0) this.scheduleIdleShutdown();
+        }
+      },
       close: async () => {
         if (closed) return;
         closed = true;
         for (const off of unsubs) off();
         try {
           if (client.isOpen) {
-            await client.send("Target.closeTarget", { targetId }, undefined, 3000).catch(() => {});
+            if (closeTargetOnClose) {
+              await client.send("Target.closeTarget", { targetId }, undefined, 3000).catch(() => {});
+            } else {
+              await client.send("Target.detachFromTarget", { sessionId }, undefined, 2000).catch(() => {});
+            }
             if (browserContextId) {
               await client.send("Target.disposeBrowserContext", { browserContextId }, undefined, 3000).catch(() => {});
             }
@@ -299,12 +408,16 @@ export class CdpBrowserPool {
   async close(): Promise<void> {
     this.clearIdleTimer();
     const client = this.client;
+    const proc = this.proc;
     this.client = null;
     if (client) {
       await client.send("Browser.close", {}, undefined, 2000).catch(() => {});
       client.close();
     }
     this.killSync();
+    if (proc) {
+      await raceTimeout(proc.exited.catch(() => 0), 3000);
+    }
   }
 
   private clearIdleTimer() {

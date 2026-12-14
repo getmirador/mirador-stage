@@ -1,8 +1,29 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ConsoleEntry, ElementInspection, NetworkFailure, Rect, StageShot, ThemeScheme, ViewportSpec } from "./model.ts";
-import { CdpBrowserPool, type ManagedPage } from "./cdp.ts";
-import { buildInspectExpression, buildPageAuditExpression, isElementInspection, isPageAuditResult, type InspectTarget } from "./inspect.ts";
+import type { CdpBrowserPool, ManagedPage } from "./cdp.ts";
+import { applyPageEmulation, attachDiagnostics, attachFetchMocking } from "./cdp-helpers.ts";
+import {
+  buildAriaTreeExpression,
+  buildInspectExpression,
+  buildPageAuditExpression,
+  isAriaTreeNodes,
+  isElementInspection,
+  isPageAuditResult,
+  type InspectTarget,
+} from "./inspect.ts";
+import {
+  defaultEmulationConfig,
+  type AriaTreeNode,
+  type ConsoleEntry,
+  type ElementInspection,
+  type EmulationConfig,
+  type NetworkEntry,
+  type NetworkFailure,
+  type Rect,
+  type StageShot,
+  type ThemeScheme,
+  type ViewportSpec,
+} from "./model.ts";
 import { cropImage, decodePng, encodePng, pngToDataUrl } from "./png.ts";
 
 export interface CaptureOptions {
@@ -13,6 +34,8 @@ export interface CaptureOptions {
   /** Extra milliseconds to wait after load for fonts/layout transitions to settle. */
   settleMs?: number;
   fullPage?: boolean;
+  emulation?: EmulationConfig;
+  pool?: CdpBrowserPool;
 }
 
 export interface InspectShotOptions {
@@ -24,6 +47,8 @@ export interface InspectShotOptions {
   /** Existing PNG bytes of the shot, to crop without taking a second screenshot when inspecting from a tab. */
   existingPngBytes?: Uint8Array;
   settleMs?: number;
+  emulation?: EmulationConfig;
+  pool?: CdpBrowserPool;
 }
 
 export interface InspectShotResult {
@@ -39,16 +64,30 @@ const NAV_TIMEOUT_MS = 20_000;
 
 /** High-level browser capture & DOM inspection service backed by a shared direct-CDP Chromium pool. */
 export class StageBrowser {
-  constructor(private readonly pool = new CdpBrowserPool()) {}
+  constructor(private readonly defaultPool?: CdpBrowserPool) {}
+
+  private poolOf(override?: CdpBrowserPool): CdpBrowserPool {
+    const pool = override ?? this.defaultPool;
+    if (!pool) throw new Error("No CDP browser pool configured.");
+    return pool;
+  }
 
   async close(): Promise<void> {
-    await this.pool.close();
+    if (this.defaultPool) await this.defaultPool.close();
   }
 
   async captureShot(options: CaptureOptions & { persistent?: boolean }): Promise<StageShot> {
-    const page = await this.pool.openPage({ persistent: options.persistent });
+    const pool = this.poolOf(options.pool);
+    const page = await pool.openPage({ persistent: options.persistent });
     try {
-      const { consoleErrors, networkFailures } = await this.prepareAndNavigate(page, options.url, options.viewport, options.theme, options.settleMs ?? DEFAULT_SETTLE_MS);
+      const { consoleErrors, consoleLogs, networkFailures, networkEntries } = await this.prepareAndNavigate(
+        page,
+        options.url,
+        options.viewport,
+        options.theme,
+        options.settleMs ?? DEFAULT_SETTLE_MS,
+        options.emulation,
+      );
 
       const auditRaw = await evaluateValue(page, buildPageAuditExpression(options.viewport.width <= 500));
       const audit = isPageAuditResult(auditRaw)
@@ -84,7 +123,9 @@ export class StageBrowser {
         scrollHeight: audit.scrollHeight,
         horizontalOverflow: audit.horizontalOverflow,
         consoleErrors,
+        consoleLogs,
         networkFailures,
+        networkEntries,
         a11yIssues: audit.a11yIssues,
       };
     } finally {
@@ -93,9 +134,10 @@ export class StageBrowser {
   }
 
   async inspectTarget(options: InspectShotOptions & { persistent?: boolean }): Promise<InspectShotResult> {
-    const page = await this.pool.openPage({ persistent: options.persistent });
+    const pool = this.poolOf(options.pool);
+    const page = await pool.openPage({ persistent: options.persistent });
     try {
-      await this.prepareAndNavigate(page, options.url, options.viewport, options.theme, options.settleMs ?? DEFAULT_SETTLE_MS);
+      await this.prepareAndNavigate(page, options.url, options.viewport, options.theme, options.settleMs ?? DEFAULT_SETTLE_MS, options.emulation);
       const raw = await evaluateValue(page, buildInspectExpression(options.target));
       const inspection = isElementInspection(raw) ? raw : null;
 
@@ -147,95 +189,70 @@ export class StageBrowser {
     }
   }
 
+  async evaluateOnUrl(options: {
+    url: string;
+    expression: string;
+    viewport: ViewportSpec;
+    theme: ThemeScheme;
+    emulation?: EmulationConfig;
+    persistent?: boolean;
+    pool?: CdpBrowserPool;
+  }): Promise<{ value: unknown; consoleLogs: ConsoleEntry[] }> {
+    const pool = this.poolOf(options.pool);
+    const page = await pool.openPage({ persistent: options.persistent });
+    try {
+      const { consoleLogs } = await this.prepareAndNavigate(page, options.url, options.viewport, options.theme, DEFAULT_SETTLE_MS, options.emulation);
+      const value = await evaluateValue(page, options.expression);
+      return { value, consoleLogs };
+    } finally {
+      await page.close();
+    }
+  }
+
+  async ariaTreeOnUrl(options: {
+    url: string;
+    viewport: ViewportSpec;
+    theme: ThemeScheme;
+    rootSelector?: string;
+    interactiveOnly?: boolean;
+    maxNodes?: number;
+    emulation?: EmulationConfig;
+    persistent?: boolean;
+    pool?: CdpBrowserPool;
+  }): Promise<{ url: string; title: string; nodes: AriaTreeNode[] }> {
+    const pool = this.poolOf(options.pool);
+    const page = await pool.openPage({ persistent: options.persistent });
+    try {
+      await this.prepareAndNavigate(page, options.url, options.viewport, options.theme, DEFAULT_SETTLE_MS, options.emulation);
+      const title = String((await evaluateValue(page, "document.title || ''").catch(() => "")) ?? "");
+      const raw = await evaluateValue(
+        page,
+        buildAriaTreeExpression({
+          rootSelector: options.rootSelector,
+          interactiveOnly: options.interactiveOnly,
+          maxNodes: options.maxNodes,
+        }),
+      );
+      return { url: options.url, title, nodes: isAriaTreeNodes(raw) ? raw : [] };
+    } finally {
+      await page.close();
+    }
+  }
+
   private async prepareAndNavigate(
     page: ManagedPage,
     url: string,
     viewport: ViewportSpec,
     theme: ThemeScheme,
     settleMs: number,
-  ): Promise<{ consoleErrors: ConsoleEntry[]; networkFailures: NetworkFailure[] }> {
+    emulation: EmulationConfig = defaultEmulationConfig(),
+  ): Promise<{ consoleErrors: ConsoleEntry[]; consoleLogs: ConsoleEntry[]; networkFailures: NetworkFailure[]; networkEntries: NetworkEntry[] }> {
     await page.send("Page.enable");
     await page.send("Runtime.enable");
     await page.send("Network.enable");
-    await page.send("Emulation.setDeviceMetricsOverride", {
-      width: viewport.width,
-      height: viewport.height,
-      deviceScaleFactor: viewport.dpr,
-      mobile: viewport.width <= 500,
-    });
-    await page.send("Emulation.setEmulatedMedia", {
-      features: [{ name: "prefers-color-scheme", value: theme }],
-    });
-
-    const consoleErrors: ConsoleEntry[] = [];
-    const networkFailures: NetworkFailure[] = [];
-    const requests = new Map<string, { url: string; method: string }>();
-
-    page.on("Runtime.consoleAPICalled", (params) => {
-      const type = String(params.type ?? "");
-      if (type !== "error" && type !== "warning") return;
-      if (consoleErrors.length >= 40) return;
-      const args = Array.isArray(params.args) ? (params.args as { value?: unknown; description?: string }[]) : [];
-      const text = args
-        .map((a) => (typeof a.value === "string" ? a.value : a.description ?? JSON.stringify(a.value)))
-        .filter(Boolean)
-        .join(" ")
-        .slice(0, 400);
-      const frames = (params.stackTrace as { callFrames?: { url?: string; lineNumber?: number }[] } | undefined)?.callFrames;
-      consoleErrors.push({
-        level: type === "error" ? "error" : "warning",
-        text: text || `console.${type}`,
-        url: frames?.[0]?.url || undefined,
-        line: typeof frames?.[0]?.lineNumber === "number" ? frames[0].lineNumber + 1 : undefined,
-      });
-    });
-
-    page.on("Runtime.exceptionThrown", (params) => {
-      if (consoleErrors.length >= 40) return;
-      const details = params.exceptionDetails as { text?: string; url?: string; lineNumber?: number; exception?: { description?: string } } | undefined;
-      const text = (details?.exception?.description || details?.text || "Uncaught exception").slice(0, 400);
-      consoleErrors.push({
-        level: "error",
-        text,
-        url: details?.url || undefined,
-        line: typeof details?.lineNumber === "number" ? details.lineNumber + 1 : undefined,
-      });
-    });
-
-    page.on("Network.requestWillBeSent", (params) => {
-      const reqId = String(params.requestId ?? "");
-      const req = params.request as { url?: string; method?: string } | undefined;
-      if (reqId && req?.url) requests.set(reqId, { url: req.url, method: req.method ?? "GET" });
-    });
-
-    page.on("Network.responseReceived", (params) => {
-      if (networkFailures.length >= 40) return;
-      const reqId = String(params.requestId ?? "");
-      const res = params.response as { url?: string; status?: number; statusText?: string } | undefined;
-      if (res && typeof res.status === "number" && res.status >= 400) {
-        const meta = requests.get(reqId);
-        networkFailures.push({
-          url: res.url ?? meta?.url ?? "",
-          method: meta?.method ?? "GET",
-          status: res.status,
-          reason: res.statusText || `HTTP ${res.status}`,
-        });
-      }
-    });
-
-    page.on("Network.loadingFailed", (params) => {
-      if (networkFailures.length >= 40) return;
-      if (params.canceled) return;
-      const reqId = String(params.requestId ?? "");
-      const meta = requests.get(reqId);
-      if (!meta) return;
-      networkFailures.push({
-        url: meta.url,
-        method: meta.method,
-        status: null,
-        reason: String(params.errorText ?? "Network error"),
-      });
-    });
+    const offMock = attachFetchMocking(page, () => emulation.mocks ?? []);
+    const diag = attachDiagnostics(page);
+    await applyPageEmulation(page, viewport, theme, emulation);
 
     let resolveLoad!: () => void;
     const loaded = new Promise<void>((resolve) => {
@@ -255,7 +272,7 @@ export class StageBrowser {
       offLoad();
     }
 
-    // Wait for fonts and two animation frames so CSS/canvas paint settles cleanly.
+    // Wait for fonts, two animation frames, and pending response bodies to settle.
     await evaluateValue(
       page,
       `new Promise((resolve) => {
@@ -268,18 +285,26 @@ export class StageBrowser {
       })`,
     ).catch(() => {});
 
-    return { consoleErrors, networkFailures };
+    offMock();
+    diag.detach();
+
+    return {
+      consoleErrors: diag.consoleErrors(),
+      consoleLogs: [...diag.consoleLogs],
+      networkFailures: diag.networkFailures(),
+      networkEntries: [...diag.networkEntries],
+    };
   }
 }
 
 async function evaluateValue(page: ManagedPage, expression: string): Promise<unknown> {
-  const res = await page.send<{ result?: { value?: unknown }; exceptionDetails?: { text?: string } }>("Runtime.evaluate", {
+  const res = await page.send<{ result?: { value?: unknown }; exceptionDetails?: { text?: string; exception?: { description?: string } } }>("Runtime.evaluate", {
     expression,
     awaitPromise: true,
     returnByValue: true,
   });
   if (res.exceptionDetails) {
-    throw new Error(res.exceptionDetails.text ?? "Page evaluation failed.");
+    throw new Error(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? "Page evaluation failed.");
   }
   return res.result?.value;
 }

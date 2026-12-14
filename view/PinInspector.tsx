@@ -1,5 +1,5 @@
 import { useEffect, useState, type KeyboardEvent } from "react";
-import type { StagePin } from "../stage/model.ts";
+import type { BoxModelMetrics, StagePin } from "../stage/model.ts";
 
 interface PinInspectorProps {
   pins: StagePin[];
@@ -18,7 +18,39 @@ interface PinInspectorProps {
   onOpenSource(file: string, line?: number): void;
 }
 
-/** Side inspector displaying DOM selector, computed styles, cropped PNG, component hint, and chat hand-off for pins. */
+function BoxModelDiagram({ box }: { box: BoxModelMetrics }) {
+  const v = (n: number) => (n === 0 ? "–" : String(n));
+  return (
+    <div className="box-model" aria-label="CSS box model">
+      <div className="bm-layer bm-margin">
+        <span className="bm-label">margin</span>
+        <span className="bm-top">{v(box.margin.top)}</span>
+        <span className="bm-right">{v(box.margin.right)}</span>
+        <span className="bm-bottom">{v(box.margin.bottom)}</span>
+        <span className="bm-left">{v(box.margin.left)}</span>
+        <div className="bm-layer bm-border">
+          <span className="bm-label">border</span>
+          <span className="bm-top">{v(box.border.top)}</span>
+          <span className="bm-right">{v(box.border.right)}</span>
+          <span className="bm-bottom">{v(box.border.bottom)}</span>
+          <span className="bm-left">{v(box.border.left)}</span>
+          <div className="bm-layer bm-padding">
+            <span className="bm-label">padding</span>
+            <span className="bm-top">{v(box.padding.top)}</span>
+            <span className="bm-right">{v(box.padding.right)}</span>
+            <span className="bm-bottom">{v(box.padding.bottom)}</span>
+            <span className="bm-left">{v(box.padding.left)}</span>
+            <div className="bm-content mono">
+              {box.content.width} × {box.content.height}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Side inspector displaying DOM selector, CSS box model, computed styles, cropped PNG, component hint, and chat hand-off for pins. */
 export function PinInspector({
   pins,
   selectedPinId,
@@ -37,9 +69,11 @@ export function PinInspector({
 }: PinInspectorProps) {
   const activePin = pins.find((p) => p.id === selectedPinId) ?? pins.at(-1) ?? null;
   const [draftNote, setDraftNote] = useState(activePin?.note ?? "");
+  const [copiedSel, setCopiedSel] = useState(false);
 
   useEffect(() => {
     setDraftNote(activePin?.note ?? "");
+    setCopiedSel(false);
   }, [activePin?.id, activePin?.note]);
 
   const commitNote = () => {
@@ -56,6 +90,16 @@ export function PinInspector({
     }
   };
 
+  const copySelector = async (selector: string) => {
+    try {
+      await navigator.clipboard.writeText(selector);
+      setCopiedSel(true);
+      setTimeout(() => setCopiedSel(false), 1400);
+    } catch {
+      // Clipboard may be unavailable.
+    }
+  };
+
   if (pins.length === 0) {
     return (
       <aside className="inspector-pane">
@@ -63,7 +107,7 @@ export function PinInspector({
           <strong>Point &amp; Ask</strong>
         </div>
         <div className="inspector-empty">
-          Click any element or drag a box on the screenshot to inspect its selector, computed CSS, and framework source — then send pins straight to your agent.
+          Flip to <strong>Pin &amp; Ask</strong> and hover or click any element (or drag a box) to inspect its selector, CSS box model, and framework source — then send pins straight to your agent.
         </div>
       </aside>
     );
@@ -131,59 +175,72 @@ export function PinInspector({
           </label>
 
           {el ? (
-            <dl className="inspector-kv">
-              <dt>Selector</dt>
-              <dd className="mono">{el.selector}</dd>
-              <dt>Box</dt>
-              <dd className="mono">
-                x:{Math.round(activePin.box.x)} y:{Math.round(activePin.box.y)} · {Math.round(activePin.box.width)}×{Math.round(activePin.box.height)}px
-              </dd>
-              {(el.role || el.accessibleName) && (
-                <>
-                  <dt>A11y</dt>
-                  <dd>
-                    {el.role ? `role=${el.role}` : ""} {el.accessibleName ? `"${el.accessibleName}"` : ""}
-                  </dd>
-                </>
-              )}
-              {el.component && (
-                <>
-                  <dt>Component</dt>
-                  <dd className="mono">
-                    {el.component.name}
-                    {el.component.file &&
-                      (canOpenInEditor ? (
-                        <button
-                          type="button"
-                          className="link-btn mono"
-                          onClick={() => onOpenSource(el.component!.file!, el.component!.line)}
-                        >
-                          {el.component.file}
-                          {el.component.line ? `:${el.component.line}` : ""}
-                        </button>
-                      ) : (
-                        <span className="muted-text">
-                          {" "}
-                          ({el.component.file}
-                          {el.component.line ? `:${el.component.line}` : ""})
-                        </span>
+            <>
+              {el.boxModel && <BoxModelDiagram box={el.boxModel} />}
+              <dl className="inspector-kv">
+                <dt>Selector</dt>
+                <dd className="mono selector-dd">
+                  <span>{el.selector}</span>
+                  <button
+                    type="button"
+                    className="btn-ghost btn-xs"
+                    onClick={() => void copySelector(el.selector)}
+                    title="Copy CSS selector"
+                  >
+                    {copiedSel ? "Copied" : "Copy"}
+                  </button>
+                </dd>
+                <dt>Box</dt>
+                <dd className="mono">
+                  x:{Math.round(activePin.box.x)} y:{Math.round(activePin.box.y)} · {Math.round(activePin.box.width)}×{Math.round(activePin.box.height)}px
+                </dd>
+                {(el.role || el.accessibleName) && (
+                  <>
+                    <dt>A11y</dt>
+                    <dd>
+                      {el.role ? `role=${el.role}` : ""} {el.accessibleName ? `"${el.accessibleName}"` : ""}
+                    </dd>
+                  </>
+                )}
+                {el.component && (
+                  <>
+                    <dt>Component</dt>
+                    <dd className="mono">
+                      {el.component.name}
+                      {el.component.file &&
+                        (canOpenInEditor ? (
+                          <button
+                            type="button"
+                            className="link-btn mono"
+                            onClick={() => onOpenSource(el.component!.file!, el.component!.line)}
+                          >
+                            {el.component.file}
+                            {el.component.line ? `:${el.component.line}` : ""}
+                          </button>
+                        ) : (
+                          <span className="muted-text">
+                            {" "}
+                            ({el.component.file}
+                            {el.component.line ? `:${el.component.line}` : ""})
+                          </span>
+                        ))}
+                    </dd>
+                  </>
+                )}
+                {styleEntries.length > 0 && (
+                  <>
+                    <dt>CSS</dt>
+                    <dd className="mono css-list">
+                      {styleEntries.slice(0, 8).map(([k, v]) => (
+                        <div key={k}>
+                          {k}: {v}
+                        </div>
                       ))}
-                  </dd>
-                </>
-              )}
-              {styleEntries.length > 0 && (
-                <>
-                  <dt>CSS</dt>
-                  <dd className="mono css-list">
-                    {styleEntries.slice(0, 8).map(([k, v]) => (
-                      <div key={k}>
-                        {k}: {v}
-                      </div>
-                    ))}
-                  </dd>
-                </>
-              )}
-            </dl>
+                    </dd>
+                  </>
+                )}
+              </dl>
+            </>
           ) : (
             <div className="muted-text">
               Region x:{Math.round(activePin.box.x)}, y:{Math.round(activePin.box.y)}, {Math.round(activePin.box.width)}×{Math.round(activePin.box.height)}px

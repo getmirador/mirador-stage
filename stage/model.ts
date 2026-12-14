@@ -1,5 +1,6 @@
 export type ThemeScheme = "light" | "dark";
 export type ThemeMode = "light" | "dark" | "both";
+export type NetworkThrottlePreset = "online" | "fast-3g" | "slow-3g" | "offline";
 
 export interface ViewportSpec {
   id: string;
@@ -24,11 +25,28 @@ export interface Rect {
   height: number;
 }
 
+export interface BoxEdges {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export interface BoxModelMetrics {
+  margin: BoxEdges;
+  border: BoxEdges;
+  padding: BoxEdges;
+  content: { width: number; height: number };
+}
+
+export type ConsoleLevel = "log" | "info" | "debug" | "warning" | "error";
+
 export interface ConsoleEntry {
-  level: "error" | "warning";
+  level: ConsoleLevel;
   text: string;
   url?: string;
   line?: number;
+  timestamp?: number;
 }
 
 export interface NetworkFailure {
@@ -36,6 +54,41 @@ export interface NetworkFailure {
   method: string;
   status: number | null;
   reason: string;
+}
+
+export interface NetworkEntry {
+  id: string;
+  url: string;
+  method: string;
+  resourceType?: string;
+  status: number | null;
+  statusText?: string;
+  failed: boolean;
+  reason?: string;
+  mimeType?: string;
+  durationMs?: number;
+  encodedBytes?: number;
+  requestHeaders?: Record<string, string>;
+  requestBody?: string;
+  responseHeaders?: Record<string, string>;
+  responseBody?: string;
+  startedAt: number;
+}
+
+export interface CookieSummary {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  httpOnly: boolean;
+  secure: boolean;
+}
+
+export interface StorageSnapshot {
+  origin: string;
+  cookies: CookieSummary[];
+  localStorage: Record<string, string>;
+  sessionStorage: Record<string, string>;
 }
 
 export interface A11yIssue {
@@ -62,8 +115,33 @@ export interface ElementInspection {
   textPreview?: string;
   rect: Rect;
   styles: Record<string, string>;
+  boxModel?: BoxModelMetrics;
   component?: ComponentHint;
   matchCount?: number;
+}
+
+export interface HoverInspection {
+  selector: string;
+  tag: string;
+  rect: Rect;
+  boxModel?: BoxModelMetrics;
+  accessibleName?: string;
+  component?: ComponentHint;
+}
+
+export interface AriaTreeNode {
+  role: string;
+  name?: string;
+  tag: string;
+  selector: string;
+  value?: string;
+  checked?: boolean;
+  disabled?: boolean;
+  expanded?: boolean;
+  level?: number;
+  href?: string;
+  rect?: Rect;
+  children?: AriaTreeNode[];
 }
 
 export interface StageShot {
@@ -82,7 +160,9 @@ export interface StageShot {
   scrollHeight: number;
   horizontalOverflow: boolean;
   consoleErrors: ConsoleEntry[];
+  consoleLogs?: ConsoleEntry[];
   networkFailures: NetworkFailure[];
+  networkEntries?: NetworkEntry[];
   a11yIssues: A11yIssue[];
 }
 
@@ -153,6 +233,13 @@ export interface BrowserInfo {
   error?: string;
 }
 
+export interface LiveTabInfo {
+  targetId: string;
+  url: string;
+  title: string;
+  active: boolean;
+}
+
 export interface LiveSessionInfo {
   active: boolean;
   url: string;
@@ -164,20 +251,107 @@ export interface LiveSessionInfo {
   scrollX: number;
   scrollY: number;
   focusedTag?: string;
+  profile?: string;
+  tabs?: LiveTabInfo[];
+  streaming?: boolean;
+  frameSeq?: number;
+}
+
+export interface VisibleChromeStatus {
+  open: boolean;
+  profile: string;
+  url: string;
+}
+
+export interface MockRouteRule {
+  id: string;
+  urlPattern: string;
+  method?: string;
+  block?: boolean;
+  status?: number;
+  contentType?: string;
+  body?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+}
+
+export interface EmulationConfig {
+  throttle: NetworkThrottlePreset;
+  reducedMotion: boolean;
+  extraHeaders: Record<string, string>;
+  mocks: MockRouteRule[];
+}
+
+export function defaultEmulationConfig(): EmulationConfig {
+  return {
+    throttle: "online",
+    reducedMotion: false,
+    extraHeaders: {},
+    mocks: [],
+  };
 }
 
 export type ActStep =
   | { action: "navigate"; url: string }
-  | { action: "click"; selector?: string; text?: string; x?: number; y?: number }
+  | {
+      action: "click";
+      selector?: string;
+      text?: string;
+      x?: number;
+      y?: number;
+      button?: "left" | "right" | "middle";
+      clickCount?: number;
+      modifiers?: string[];
+    }
+  | { action: "dblclick"; selector?: string; text?: string; x?: number; y?: number }
+  | { action: "rightclick"; selector?: string; text?: string; x?: number; y?: number }
   | { action: "hover"; selector?: string; text?: string; x?: number; y?: number }
+  | {
+      action: "drag";
+      fromSelector?: string;
+      fromX?: number;
+      fromY?: number;
+      toSelector?: string;
+      toX?: number;
+      toY?: number;
+    }
   | { action: "fill"; selector?: string; value: string; clear?: boolean }
   | { action: "type"; text: string }
-  | { action: "press"; key: string }
+  | { action: "press"; key: string; modifiers?: string[] }
+  | { action: "select"; selector: string; value?: string; label?: string }
+  | { action: "check"; selector: string; checked?: boolean }
+  | { action: "upload"; selector: string; files: string[] }
   | { action: "scroll"; deltaX?: number; deltaY?: number; x?: number; y?: number }
-  | { action: "wait"; ms?: number; selector?: string }
+  | { action: "wait"; ms?: number; selector?: string; text?: string; networkIdle?: boolean }
+  | { action: "assert"; selector?: string; text?: string; urlContains?: string; absent?: boolean }
+  | { action: "eval"; expression: string }
   | { action: "back" }
   | { action: "forward" }
-  | { action: "reload" };
+  | { action: "reload" }
+  | { action: "newTab"; url?: string }
+  | { action: "switchTab"; index?: number; urlContains?: string; targetId?: string }
+  | { action: "closeTab"; targetId?: string };
+
+export interface StageFlow {
+  id: string;
+  name: string;
+  url?: string;
+  steps: ActStep[];
+  viewports?: string[];
+  theme?: ThemeMode;
+  source?: "saved" | "config";
+}
+
+export interface StageSuiteResult {
+  flowId: string;
+  flowName: string;
+  ok: boolean;
+  error?: string;
+  url: string;
+  shots: StageShot[];
+  diffs: ShotDiff[];
+  stepLog: string[];
+}
 
 export interface StageTabState {
   workspaceName: string;
@@ -195,6 +369,12 @@ export interface StageTabState {
   pins: StagePin[];
   lastTurnAutoDiffAt: number | null;
   live: LiveSessionInfo | null;
+  activeProfile: string;
+  profiles: string[];
+  visibleChrome: VisibleChromeStatus | null;
+  emulation: EmulationConfig;
+  flows: StageFlow[];
+  hasSuiteConfig: boolean;
 }
 
 export interface StageSnapItemData {
@@ -235,6 +415,16 @@ export function themesOf(mode: ThemeMode): ThemeScheme[] {
   return mode === "both" ? ["light", "dark"] : [mode];
 }
 
+export function sanitizeProfileName(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return cleaned || "default";
+}
+
 export function normalizeUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error("Enter a URL to snap, e.g. http://localhost:5173.");
@@ -253,8 +443,8 @@ export function normalizeUrl(raw: string): string {
   return parsed.toString();
 }
 
-export function baselineKey(url: string, viewportId: string, theme: ThemeScheme): string {
-  return `${url}|${viewportId}|${theme}`;
+export function baselineKey(url: string, viewportId: string, theme: ThemeScheme, flowId?: string): string {
+  return flowId ? `flow:${flowId}|${viewportId}|${theme}` : `${url}|${viewportId}|${theme}`;
 }
 
 export function routeLabelOf(url: string): string {
@@ -269,6 +459,14 @@ export function routeLabelOf(url: string): string {
   } catch {
     return url;
   }
+}
+
+export function matchesUrlPattern(url: string, pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed || trimmed === "*") return true;
+  if (!trimmed.includes("*")) return url.includes(trimmed);
+  const escaped = trimmed.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(escaped, "i").test(url);
 }
 
 export function formatPinsPrompt(pins: StagePin[], extraNote?: string): string {
@@ -307,6 +505,51 @@ export function formatPinsPrompt(pins: StagePin[], extraNote?: string): string {
     lines.push(extraNote.trim());
   }
   return lines.join("\n").trim();
+}
+
+export function formatDiagnosticPrompt(
+  kind: "console" | "network" | "a11y",
+  url: string,
+  payload: ConsoleEntry | NetworkEntry | NetworkFailure | A11yIssue,
+): string {
+  if (kind === "console") {
+    const entry = payload as ConsoleEntry;
+    const loc = entry.url ? ` at \`${entry.url}${entry.line ? `:${entry.line}` : ""}\`` : "";
+    return `Fix this browser console ${entry.level} observed in Stage on \`${url}\`${loc}:\n\n\`\`\`\n${entry.text}\n\`\`\``;
+  }
+  if (kind === "network") {
+    const req = payload as NetworkEntry & Partial<NetworkFailure>;
+    const lines = [
+      `Investigate and fix this network issue observed in Stage on \`${url}\`:`,
+      `- **Request:** \`${req.method} ${req.url}\``,
+      `- **Status:** \`${req.status ?? "FAILED"}\`${req.reason || req.statusText ? ` (${req.reason ?? req.statusText})` : ""}`,
+    ];
+    if (req.requestBody) lines.push(`- **Request body:**\n\`\`\`json\n${req.requestBody.slice(0, 1200)}\n\`\`\``);
+    if (req.responseBody) lines.push(`- **Response body:**\n\`\`\`\n${req.responseBody.slice(0, 1600)}\n\`\`\``);
+    return lines.join("\n");
+  }
+  const issue = payload as A11yIssue;
+  return `Fix this accessibility issue (\`${issue.rule}\`, ${issue.severity}) observed in Stage on \`${url}\`:\n- **Element:** \`${issue.selector}\`\n- **Issue:** ${issue.message}`;
+}
+
+export function formatAriaTree(nodes: AriaTreeNode[], indent = 0): string {
+  const lines: string[] = [];
+  const pad = "  ".repeat(indent);
+  for (const node of nodes) {
+    const attrs: string[] = [];
+    if (node.name) attrs.push(JSON.stringify(node.name));
+    if (node.value !== undefined && node.value !== "") attrs.push(`value=${JSON.stringify(node.value)}`);
+    if (node.checked !== undefined) attrs.push(node.checked ? "checked" : "unchecked");
+    if (node.expanded !== undefined) attrs.push(node.expanded ? "expanded" : "collapsed");
+    if (node.disabled) attrs.push("disabled");
+    if (node.href) attrs.push(`href=${JSON.stringify(node.href)}`);
+    const suffix = attrs.length > 0 ? ` ${attrs.join(" ")}` : "";
+    lines.push(`${pad}- ${node.role}${suffix} [${node.selector}]`);
+    if (node.children && node.children.length > 0) {
+      lines.push(formatAriaTree(node.children, indent + 1));
+    }
+  }
+  return lines.join("\n");
 }
 
 function clampInt(value: number, min: number, max: number): number {
