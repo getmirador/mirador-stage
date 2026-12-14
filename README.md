@@ -1,6 +1,6 @@
 # Stage for Mirador
 
-A [Mirador](https://github.com/sodre90/mirador) plugin combining a **live streaming local browser**, **full DevTools inspection**, **DOM-aware Point-and-Ask**, **network mocking**, and **before/after visual regression suites** right beside your coding agent.
+A [Mirador](https://github.com/getmirador/mirador) plugin combining a **live streaming local browser**, **full DevTools inspection**, **DOM-aware Point-and-Ask**, **network mocking**, and **before/after visual regression suites** right beside your coding agent.
 
 ## What it does
 
