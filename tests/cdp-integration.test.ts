@@ -3,11 +3,12 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CanvasPluginStorage, CanvasToolContext, PluginItem } from "../mirador/api.ts";
-import host from "../host.ts";
+import host, { closeStageBrowsers } from "../host.ts";
 import { discoverBrowser } from "../stage/cdp.ts";
 import { StageController } from "../stage/controller.ts";
 import { diffPngs } from "../stage/diff.ts";
 import type { StageCanvasItemData } from "../stage/model.ts";
+import { pointStageCacheAt } from "./stage-cache-env.ts";
 
 function memoryStorage(): CanvasPluginStorage {
   const map = new Map<string, unknown>();
@@ -77,10 +78,12 @@ describe.skipIf(!browserInfo.available)("Stage direct CDP integration", () => {
   let server: ReturnType<typeof Bun.serve>;
   let baseUrl: string;
   let cacheDir: string;
+  let restoreCacheEnv: () => void;
   let controller: StageController;
 
   beforeAll(() => {
     cacheDir = mkdtempSync(join(tmpdir(), "mirador-stage-test-"));
+    restoreCacheEnv = pointStageCacheAt(cacheDir);
     controller = new StageController(undefined, cacheDir);
     server = Bun.serve({
       port: 0,
@@ -96,8 +99,10 @@ describe.skipIf(!browserInfo.available)("Stage direct CDP integration", () => {
 
   afterAll(async () => {
     await controller.close();
+    await closeStageBrowsers();
     server.stop(true);
     rmSync(cacheDir, { recursive: true, force: true });
+    restoreCacheEnv();
   });
 
   test(
@@ -201,6 +206,7 @@ describe.skipIf(!browserInfo.available)("Stage direct CDP integration", () => {
       expect(snapOut).toContain("Captured 1 baseline snapshot");
       expect(published.length).toBe(1);
       expect(published[0]!.type).toBe("snap");
+      expect(published[0]!.data.shots[0]!.imagePath.startsWith(cacheDir)).toBe(true);
       expect(published[0]!.data.shots[0]!.imageDataUrl?.startsWith("data:image/png;base64,")).toBe(true);
       expect(host.items.snap!.outcome?.(published[0]!.data)).toContain("1 shot");
 

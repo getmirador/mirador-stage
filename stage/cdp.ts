@@ -289,12 +289,11 @@ export class CdpBrowserPool {
   private launching: Promise<CdpClient> | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private activePages = 0;
+  private readonly onProcessExit = () => {
+    this.killSync();
+  };
 
-  constructor(readonly persistentProfileDir?: string) {
-    process.once("exit", () => {
-      this.killSync();
-    });
-  }
+  constructor(readonly persistentProfileDir?: string) {}
 
   get isRunning(): boolean {
     return this.client?.isOpen === true || this.proc !== null;
@@ -416,7 +415,15 @@ export class CdpBrowserPool {
     }
     this.killSync();
     if (proc) {
-      await raceTimeout(proc.exited.catch(() => 0), 3000);
+      const exited = await raceTimeout(proc.exited.catch(() => 0), 3000);
+      if (exited === "timeout") {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+        await raceTimeout(proc.exited.catch(() => 0), 1000);
+      }
     }
   }
 
@@ -483,17 +490,24 @@ export class CdpBrowserPool {
       stderr: "pipe",
     });
     this.proc = proc;
+    process.once("exit", this.onProcessExit);
 
-    const wsUrl = await waitForDevToolsWsUrl(proc.stderr, LAUNCH_TIMEOUT_MS);
-    const ws = await openWebSocket(wsUrl, 5000);
-    const client = new CdpClient(ws, () => {
-      if (this.client === client) this.client = null;
-    });
-    this.client = client;
-    return client;
+    try {
+      const wsUrl = await waitForDevToolsWsUrl(proc.stderr, LAUNCH_TIMEOUT_MS);
+      const ws = await openWebSocket(wsUrl, 5000);
+      const client = new CdpClient(ws, () => {
+        if (this.client === client) this.client = null;
+      });
+      this.client = client;
+      return client;
+    } catch (error) {
+      this.killSync();
+      throw error;
+    }
   }
 
   private killSync() {
+    process.off("exit", this.onProcessExit);
     const proc = this.proc;
     this.proc = null;
     if (proc) {

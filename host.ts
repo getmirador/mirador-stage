@@ -36,6 +36,11 @@ import {
 import { parseActSteps } from "./stage/steps.ts";
 
 const controller = new StageController();
+
+/** Mirador has no unload hook for plugins, so only tests close the browsers the host launched. */
+export function closeStageBrowsers(): Promise<void> {
+  return controller.close();
+}
 let bgContext: PluginBackgroundContext | null = null;
 
 function workspaceHandle(workspaceId: string): { storage: WorkspaceTabContext["storage"]; changed: () => void } | null {

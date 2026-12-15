@@ -3,10 +3,11 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CanvasPluginStorage, CanvasToolContext, PluginItem } from "../mirador/api.ts";
-import host from "../host.ts";
+import host, { closeStageBrowsers } from "../host.ts";
 import { discoverBrowser } from "../stage/cdp.ts";
 import { StageController } from "../stage/controller.ts";
 import type { StageCanvasItemData } from "../stage/model.ts";
+import { pointStageCacheAt } from "./stage-cache-env.ts";
 
 function memoryStorage(): CanvasPluginStorage {
   const map = new Map<string, unknown>();
@@ -100,6 +101,7 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
   let server: ReturnType<typeof Bun.serve>;
   let baseUrl: string;
   let cacheDir: string;
+  let restoreCacheEnv: () => void;
   let workspaceDir: string;
   let controller: StageController;
   let variant: "a" | "b" = "a";
@@ -107,6 +109,7 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
 
   beforeAll(() => {
     cacheDir = mkdtempSync(join(tmpdir(), "mirador-stage-v3-cache-"));
+    restoreCacheEnv = pointStageCacheAt(cacheDir);
     workspaceDir = mkdtempSync(join(tmpdir(), "mirador-stage-v3-ws-"));
     controller = new StageController(undefined, cacheDir);
 
@@ -153,9 +156,11 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
 
   afterAll(async () => {
     await controller.close();
+    await closeStageBrowsers();
     server.stop(true);
     rmSync(cacheDir, { recursive: true, force: true });
     rmSync(workspaceDir, { recursive: true, force: true });
+    restoreCacheEnv();
   });
 
   test(
@@ -362,8 +367,6 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
     async () => {
       const storage = memoryStorage();
       const published: PluginItem<StageCanvasItemData>[] = [];
-      const prevCacheEnv = process.env.STAGE_CACHE_DIR;
-      process.env.STAGE_CACHE_DIR = cacheDir;
 
       try {
         writeFileSync(
@@ -422,6 +425,7 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
         variant = "a";
         const baseOut = await host.tools.stage_suite!.run({ saveAsBaseline: true }, ctx);
         expect(baseOut).toContain("✓ Select Pro Plan");
+        expect(published[0]!.data.shots[0]!.imagePath.startsWith(cacheDir)).toBe(true);
 
         // 2. Switch app to variant "b" (different background color) and re-run suite -> detects pixel diff!
         variant = "b";
@@ -445,8 +449,6 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
         await host.tools.stage_emulate!.run({ reset: true }, ctx);
       } finally {
         variant = "a";
-        if (prevCacheEnv === undefined) delete process.env.STAGE_CACHE_DIR;
-        else process.env.STAGE_CACHE_DIR = prevCacheEnv;
       }
     },
     45_000,
