@@ -166,6 +166,7 @@ export async function dispatchMouseDrag(
   steps = 8,
 ): Promise<void> {
   await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: fromX, y: fromY });
+  await new Promise((resolve) => setTimeout(resolve, CLICK_MOVE_PAUSE_MS));
   await page.send("Input.dispatchMouseEvent", { type: "mousePressed", x: fromX, y: fromY, button: "left", clickCount: 1 });
   for (let i = 1; i <= steps; i++) {
     const t = i / steps;
@@ -218,23 +219,12 @@ export async function applyPageEmulation(
   });
   await page.send("Network.emulateNetworkConditions", networkThrottleParams(emulation.throttle)).catch(() => {});
   await page.send("Network.setExtraHTTPHeaders", { headers: emulation.extraHeaders ?? {} }).catch(() => {});
-  await hideHeadlessUserAgent(page);
 
   const activeMocks = (emulation.mocks ?? []).filter((m) => m.enabled !== false && m.urlPattern.trim() !== "");
   if (activeMocks.length > 0) {
     await page.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }).catch(() => {});
   } else {
     await page.send("Fetch.disable").catch(() => {});
-  }
-}
-
-async function hideHeadlessUserAgent(page: ManagedPage): Promise<void> {
-  const res = await page
-    .send<{ result?: { value?: string } }>("Runtime.evaluate", { expression: "navigator.userAgent", returnByValue: true })
-    .catch(() => null);
-  const userAgent = res?.result?.value;
-  if (typeof userAgent === "string" && userAgent.includes("HeadlessChrome")) {
-    await page.send("Emulation.setUserAgentOverride", { userAgent: userAgent.replace("HeadlessChrome", "Chrome") }).catch(() => {});
   }
 }
 

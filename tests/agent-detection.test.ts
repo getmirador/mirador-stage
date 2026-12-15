@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CanvasPluginStorage } from "../mirador/api.ts";
-import { closeStageBrowsers } from "../host.ts";
 import { discoverBrowser } from "../stage/cdp.ts";
 import { StageController } from "../stage/controller.ts";
 import type { ActStep } from "../stage/model.ts";
@@ -105,7 +104,6 @@ describe.skipIf(!browserInfo.available)("Stage browser passes agent-detection ch
 
   afterAll(async () => {
     await controller.close();
-    await closeStageBrowsers();
     server.stop(true);
     rmSync(cacheDir, { recursive: true, force: true });
     restoreCacheEnv();
@@ -125,6 +123,11 @@ describe.skipIf(!browserInfo.available)("Stage browser passes agent-detection ch
       expect(String(liveUserAgent.value)).not.toContain("HeadlessChrome");
       expect(String(liveUserAgent.value)).toContain("Chrome/");
 
+      const clientHintBrands = await controller.evalInWorkspace(ws, storage, {
+        expression: "navigator.userAgentData?.brands?.length ?? -1",
+      });
+      expect(Number(clientHintBrands.value)).toBeGreaterThan(0);
+
       const captureUserAgent = await controller.evalInWorkspace(ws, storage, {
         url: `${baseUrl}/`,
         useLiveSession: false,
@@ -133,7 +136,10 @@ describe.skipIf(!browserInfo.available)("Stage browser passes agent-detection ch
       expect(String(captureUserAgent.value)).not.toContain("HeadlessChrome");
       expect(String(captureUserAgent.value)).toContain("Chrome/");
 
-      const steps = Array.from({ length: 6 }, (): ActStep => ({ action: "click", selector: "#btn" }));
+      const steps = Array.from({ length: 6 }, (): ActStep[] => [
+        { action: "click", selector: "#btn" },
+        { action: "wait", ms: 320 },
+      ]).flat();
       await controller.act(ws, storage, { steps });
 
       const result = await controller.evalInWorkspace(ws, storage, { expression: "window.__agentDetection()" });
@@ -145,7 +151,8 @@ describe.skipIf(!browserInfo.available)("Stage browser passes agent-detection ch
       expect(detection.clicks.length).toBe(6);
       expect(detection.clicks.every((click) => click.holdMs >= 15)).toBe(true);
       expect(detection.clicks.every((click) => click.moveToPressMs > 50)).toBe(true);
-      expect(detection.clicks.every((click) => click.synthetic)).toBe(false);
+      expect(detection.clicks.every((click) => !click.synthetic)).toBe(true);
+      expect(detection.score).toBe(0);
       expect(detection.verdict).toBe("human");
     },
     30_000,

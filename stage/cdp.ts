@@ -468,10 +468,12 @@ export class CdpBrowserPool {
     }
 
     const isHeadlessShell = basename(info.executablePath).includes("headless-shell");
+    const userAgent = normalChromeUserAgent(info.executablePath);
     const args = [
       ...(isHeadlessShell ? [] : ["--headless=new"]),
       // Headless Chrome otherwise exposes navigator.webdriver as true, which agent-detection scripts read.
       "--disable-blink-features=AutomationControlled",
+      ...(userAgent ? [`--user-agent=${userAgent}`] : []),
       "--remote-debugging-port=0",
       "--disable-gpu",
       "--no-first-run",
@@ -529,6 +531,27 @@ export class CdpBrowserPool {
       }
     }
   }
+}
+
+/** Builds the non-headless Chrome user agent for this browser so the launch flag does not reveal "HeadlessChrome". */
+function normalChromeUserAgent(executablePath: string): string | null {
+  let output = "";
+  try {
+    output = Bun.spawnSync([executablePath, "--version"]).stdout.toString();
+  } catch {
+    return null;
+  }
+  const major = /(\d+)\.\d+/.exec(output)?.[1];
+  if (!major) return null;
+  const platform =
+    process.platform === "darwin"
+      ? "Macintosh; Intel Mac OS X 10_15_7"
+      : process.platform === "win32"
+        ? "Windows NT 10.0; Win64; x64"
+        : process.arch === "arm64"
+          ? "X11; Linux aarch64"
+          : "X11; Linux x86_64";
+  return `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
 }
 
 async function waitForDevToolsWsUrl(stderr: ReadableStream<Uint8Array>, timeoutMs: number): Promise<string> {
