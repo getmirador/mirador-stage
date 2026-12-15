@@ -470,6 +470,8 @@ export class CdpBrowserPool {
     const isHeadlessShell = basename(info.executablePath).includes("headless-shell");
     const args = [
       ...(isHeadlessShell ? [] : ["--headless=new"]),
+      // Headless Chrome otherwise exposes navigator.webdriver as true, which agent-detection scripts read.
+      "--disable-blink-features=AutomationControlled",
       "--remote-debugging-port=0",
       "--disable-gpu",
       "--no-first-run",

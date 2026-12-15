@@ -17,6 +17,10 @@ const MAX_CONSOLE_ENTRIES = 120;
 const MAX_NETWORK_ENTRIES = 150;
 const MAX_BODY_CHARS = 32_000;
 
+// Agent-detection scripts flag presses under 50 ms after the last pointer move and holds under 15 ms.
+const CLICK_MOVE_PAUSE_MS = 80;
+const CLICK_HOLD_MS = 60;
+
 interface SpecialKeyDef {
   key: string;
   code: string;
@@ -145,8 +149,10 @@ export async function dispatchMouseClick(
   const count = Math.max(1, options.clickCount ?? 1);
   const modifiers = modifierBitmask(options.modifiers);
   await page.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, modifiers });
+  await new Promise((resolve) => setTimeout(resolve, CLICK_MOVE_PAUSE_MS));
   for (let i = 1; i <= count; i++) {
     await page.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: i, modifiers });
+    await new Promise((resolve) => setTimeout(resolve, CLICK_HOLD_MS));
     await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount: i, modifiers });
   }
 }
@@ -212,12 +218,23 @@ export async function applyPageEmulation(
   });
   await page.send("Network.emulateNetworkConditions", networkThrottleParams(emulation.throttle)).catch(() => {});
   await page.send("Network.setExtraHTTPHeaders", { headers: emulation.extraHeaders ?? {} }).catch(() => {});
+  await hideHeadlessUserAgent(page);
 
   const activeMocks = (emulation.mocks ?? []).filter((m) => m.enabled !== false && m.urlPattern.trim() !== "");
   if (activeMocks.length > 0) {
     await page.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }).catch(() => {});
   } else {
     await page.send("Fetch.disable").catch(() => {});
+  }
+}
+
+async function hideHeadlessUserAgent(page: ManagedPage): Promise<void> {
+  const res = await page
+    .send<{ result?: { value?: string } }>("Runtime.evaluate", { expression: "navigator.userAgent", returnByValue: true })
+    .catch(() => null);
+  const userAgent = res?.result?.value;
+  if (typeof userAgent === "string" && userAgent.includes("HeadlessChrome")) {
+    await page.send("Emulation.setUserAgentOverride", { userAgent: userAgent.replace("HeadlessChrome", "Chrome") }).catch(() => {});
   }
 }
 
