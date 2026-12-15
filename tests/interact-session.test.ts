@@ -267,6 +267,16 @@ describe.skipIf(!browserInfo.available)("Stage v2 live interactive session and s
       );
       expect(liveInspect).toContain("#modal-heading");
       expect(liveInspect).toContain("Cropped screenshot:");
+
+      const snapshot = published[0]!;
+      expect(snapshot.title).toBe(`Snapshot · ${new URL(baseUrl).host}`);
+      await host.tools.stage_act!.run({ url: `${baseUrl}/page2`, steps: [{ action: "wait", text: "Page Two" }] }, ctx);
+      const reopened = await host.action!(
+        snapshot,
+        { type: "open-in-stage", shotId: snapshot.data.shots[0]!.id },
+        { ...ctx, openInEditor: () => {} },
+      );
+      expect(reopened).toEqual({ url: `${baseUrl}/` });
     },
     30_000,
   );

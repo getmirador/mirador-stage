@@ -1002,8 +1002,13 @@ function WorkspaceTabApp() {
   );
 }
 
+function capturedAtLabel(capturedAt: number): string {
+  return new Date(capturedAt).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
 function CanvasItemApp() {
   const [item, setItem] = useState<PluginItem<StageCanvasItemData> | null>(null);
+  const [openInStage, setOpenInStage] = useState<"idle" | "opening" | "opened">("idle");
   const [activeShotId, setActiveShotId] = useState<string | null>(null);
   const [selectedPinId, setSelectedPinId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"inspect" | "diff">("inspect");
@@ -1087,13 +1092,37 @@ function CanvasItemApp() {
     }
   };
 
+  const loadInLiveBrowser = async () => {
+    setOpenInStage("opening");
+    setBannerError(null);
+    try {
+      await sendAction({ type: "open-in-stage", shotId: activeShot?.id });
+      setOpenInStage("opened");
+    } catch (err) {
+      setOpenInStage("idle");
+      setBannerError(errorText(err));
+    }
+  };
+
   return (
     <div className="stage-shell">
       <header className="toolbar">
         <div className="controls-row">
+          <span className="snapshot-pill">
+            {data.kind === "diff" ? "Diff" : "Snapshot"} · {capturedAtLabel(data.capturedAt)}
+          </span>
           <strong className="item-url mono">{data.url}</strong>
           <button type="button" className="btn-icon btn-icon-sm" onClick={() => bridge().openLink(data.url)} title="Open URL in browser">
             ↗
+          </button>
+          <button
+            type="button"
+            className="btn-secondary btn-xs"
+            disabled={openInStage === "opening"}
+            onClick={() => void loadInLiveBrowser()}
+            title="Load this page in Stage's live browser"
+          >
+            {openInStage === "opening" ? "Opening…" : openInStage === "opened" ? "Opened in the Stage tab" : "Open in Stage"}
           </button>
           {diffs.length > 0 && (
             <div className="seg-group">

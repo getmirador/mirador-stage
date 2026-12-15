@@ -231,7 +231,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         });
         context.publish({
           type: "snap",
-          title: `Stage · ${routeLabelOf(url)}`,
+          title: `Snapshot · ${routeLabelOf(url)}`,
           data: itemData,
         });
 
@@ -367,7 +367,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         });
         context.publish({
           type: "snap",
-          title: `Stage · ${routeLabelOf(res.shot.url)}`,
+          title: `Snapshot · ${routeLabelOf(res.shot.url)}`,
           data: itemData,
         });
         return `Executed ${res.stepLog.length} step(s) → now at ${res.shot.url} (${res.stepLog.join(" → ")}):\n${summarizeShotsForAgent([res.shot])}`;
@@ -787,6 +787,13 @@ const host: CanvasHost<StageCanvasItemData> = {
         if (!promptText) throw new Error("Add a pin or note before sending.");
         await context.prompt(promptText);
         return { ok: true };
+      }
+      case "open-in-stage": {
+        const shot = current.shots.find((s) => s.id === action.shotId) ?? current.shots[0];
+        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
+        const res = await controller.liveOpen(context.workspace.id, wsStorage, shot?.url ?? current.url, shot?.viewport.id, shot?.theme);
+        notifyWorkspace(context.workspace.id);
+        return { url: res.shot.url };
       }
       case "send-diagnostic": {
         const kind = action.kind === "console" || action.kind === "network" || action.kind === "a11y" ? action.kind : null;
