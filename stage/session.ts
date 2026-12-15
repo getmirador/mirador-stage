@@ -46,6 +46,7 @@ import { cropImage, decodePng, encodePng, pngToDataUrl } from "./png.ts";
 const NAV_TIMEOUT_MS = 20_000;
 const INTERACT_SETTLE_MS = 160;
 const SESSION_IDLE_MS = 10 * 60 * 1000;
+const CACHE_CLEAR_TIMEOUT_MS = 2_000;
 const SCREENCAST_HEARTBEAT_MS = 4_500;
 
 export interface LiveSnapResult {
@@ -173,18 +174,19 @@ export class LivePageSession {
   async clearSession(): Promise<void> {
     return this.runSerialized(async () => {
       await this.stopScreencast();
-      if (this.page) {
-        await this.page.send("Network.clearBrowserCookies").catch(() => {});
-        await this.page.send("Network.clearBrowserCache").catch(() => {});
+      const page = this.page;
+      if (page) {
+        await page.send("Network.clearBrowserCookies").catch(() => {});
         if (this.url && this.url.startsWith("http")) {
           try {
             const origin = new URL(this.url).origin;
-            await this.page.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(() => {});
+            await page.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(() => {});
           } catch {
             // Ignore malformed URL.
           }
         }
-        const page = this.page;
+        // Chrome often never answers this on a persistent on-disk profile, which the live session always uses.
+        await page.send("Network.clearBrowserCache", {}, CACHE_CLEAR_TIMEOUT_MS).catch(() => {});
         this.detachPageListeners();
         this.page = null;
         await page.close().catch(() => {});
