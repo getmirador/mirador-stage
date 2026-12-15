@@ -153,6 +153,11 @@ function emptyState(): PersistedWorkspaceState {
   };
 }
 
+function withRoute(routes: StageRoute[], url: string): StageRoute[] {
+  if (routes.some((r) => r.url === url)) return routes;
+  return [{ id: `route-${Date.now()}`, url, label: routeLabelOf(url) }, ...routes].slice(0, MAX_ROUTES);
+}
+
 function stripShotData(shot: StageShot): StageShot {
   const { imageDataUrl: _ignored, ...rest } = shot;
   // Trim oversized response bodies in persisted tab state; full bodies stay on live session.
@@ -684,13 +689,11 @@ export class StageController {
     workspaceId: string,
     storage: CanvasPluginStorage,
     result: LiveSnapResult,
-    options: { saveAsBaseline?: boolean; flowId?: string } = {},
+    options: { saveAsBaseline?: boolean; flowId?: string; openedUrl?: string } = {},
   ): { shot: StageShot; live: LiveSessionInfo; diffs: ShotDiff[] } {
     const next = this.readPersisted(storage);
     next.url = result.shot.url;
-    if (!next.routes.some((r) => r.url === result.shot.url)) {
-      next.routes = [{ id: `route-${Date.now()}`, url: result.shot.url, label: routeLabelOf(result.shot.url) }, ...next.routes].slice(0, MAX_ROUTES);
-    }
+    if (options.openedUrl) next.routes = withRoute(next.routes, normalizeUrl(options.openedUrl));
     const others = next.shots.filter(
       (s) => !(s.viewport.id === result.shot.viewport.id && s.theme === result.shot.theme),
     );
@@ -710,7 +713,7 @@ export class StageController {
     workspaceId: string,
     storage: CanvasPluginStorage,
     fn: (session: LivePageSession, state: PersistedWorkspaceState) => Promise<LiveSnapResult>,
-    options: { saveAsBaseline?: boolean; profile?: string; flowId?: string } = {},
+    options: { saveAsBaseline?: boolean; profile?: string; flowId?: string; openedUrl?: string } = {},
   ) {
     this.capturingWorkspaces.add(workspaceId);
     this.lastErrors.set(workspaceId, null);
@@ -730,12 +733,17 @@ export class StageController {
   }
 
   async liveOpen(workspaceId: string, storage: CanvasPluginStorage, rawUrl?: string, viewportId?: string, theme?: ThemeScheme) {
-    return this.runLiveAction(workspaceId, storage, async (session, state) => {
-      const url = rawUrl?.trim() ? rawUrl : state.url;
-      const vp = parseViewport(viewportId ?? state.selectedViewports[0] ?? "desktop");
-      const th: ThemeScheme = theme ?? (state.themeMode === "dark" ? "dark" : "light");
-      return session.openUrl(url, vp, th, { durable: false, emulation: state.emulation });
-    });
+    const openedUrl = rawUrl?.trim() || undefined;
+    return this.runLiveAction(
+      workspaceId,
+      storage,
+      async (session, state) => {
+        const vp = parseViewport(viewportId ?? state.selectedViewports[0] ?? "desktop");
+        const th: ThemeScheme = theme ?? (state.themeMode === "dark" ? "dark" : "light");
+        return session.openUrl(openedUrl ?? state.url, vp, th, { durable: false, emulation: state.emulation });
+      },
+      { openedUrl },
+    );
   }
 
   async liveClick(
@@ -792,7 +800,7 @@ export class StageController {
   }
 
   async liveNewTab(workspaceId: string, storage: CanvasPluginStorage, url?: string) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.newTab(url));
+    return this.runLiveAction(workspaceId, storage, (session) => session.newTab(url), { openedUrl: url?.trim() || undefined });
   }
 
   async liveSwitchTab(workspaceId: string, storage: CanvasPluginStorage, selector: { targetId?: string; index?: number; urlContains?: string }) {
@@ -864,7 +872,7 @@ export class StageController {
           emulation: state.emulation,
         });
       },
-      { saveAsBaseline: req.saveAsBaseline, profile: req.profile },
+      { saveAsBaseline: req.saveAsBaseline, profile: req.profile, openedUrl: req.url?.trim() || undefined },
     );
   }
 
@@ -926,9 +934,7 @@ export class StageController {
       next.url = url;
       next.selectedViewports = viewportSpecs.map((v) => v.id);
       next.themeMode = themeMode;
-      if (!next.routes.some((r) => r.url === url)) {
-        next.routes = [{ id: `route-${Date.now()}`, url, label: routeLabelOf(url) }, ...next.routes].slice(0, MAX_ROUTES);
-      }
+      if (req.url?.trim()) next.routes = withRoute(next.routes, url);
       next.shots = shots;
       if (req.saveAsBaseline) {
         for (const shot of shots) {
@@ -1225,7 +1231,7 @@ export class StageController {
                     durable: true,
                     emulation: st.emulation,
                   }),
-                { saveAsBaseline: options.saveAsBaseline, flowId: flow.id },
+                { saveAsBaseline: options.saveAsBaseline, flowId: flow.id, openedUrl: targetUrl },
               );
               flowShots.push(res.shot);
               flowDiffs.push(...res.diffs.filter((d) => d.shotId === res.shot.id));

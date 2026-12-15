@@ -191,6 +191,27 @@ describe.skipIf(!browserInfo.available)("Stage v2 live interactive session and s
   );
 
   test(
+    "remembers routes only for pages opened by URL, not pages reached by clicks or history",
+    async () => {
+      const storage = memoryStorage();
+      const ws = "ws-routes";
+      const routeUrls = () => controller.tabState(ws, "Fixture", storage).routes.map((r) => r.url);
+
+      await controller.liveOpen(ws, storage, `${baseUrl}/`, "desktop", "light");
+      await controller.act(ws, storage, { steps: [{ action: "click", selector: "#next-link" }] });
+      await controller.capture(ws, storage, {});
+      await controller.liveBack(ws, storage);
+      await controller.liveReload(ws, storage);
+      await controller.liveOpen(ws, storage);
+      expect(routeUrls()).toEqual([`${baseUrl}/`]);
+
+      await controller.act(ws, storage, { url: `${baseUrl}/login`, steps: [{ action: "wait", text: "Signed in" }] });
+      expect(routeUrls()).toEqual([`${baseUrl}/login`, `${baseUrl}/`]);
+    },
+    30_000,
+  );
+
+  test(
     "runs host stage_act and live stage_inspect tools end-to-end",
     async () => {
       const storage = memoryStorage();
