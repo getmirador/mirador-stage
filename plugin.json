@@ -9,6 +9,20 @@
   "guide": "guide.md",
   "tagline": "Live streaming local browser, DevTools console/network/eval, DOM Point-and-Ask, visual diffs, and .stage.json suites.",
   "description": "Browse, stream, debug, and visually test your running local web app inside Mirador over direct CDP. Features isolated per-workspace auth profiles and visible Chrome OAuth/SSO login, real-time screencast frames and DevTools hover box-model inspection, full Console/Network payload & Storage drawers with one-click Ask-agent handoff, multi-tab popups, throttling and request mocking, Figma/mockup overlay comparison, and .stage.json visual regression suites alongside 9 MCP tools (stage_tree, stage_act, stage_eval, stage_logs, stage_emulate, stage_snap, stage_diff, stage_inspect, stage_suite).",
+  "screenshots": [
+    {
+      "path": "screenshots/live-browser-devtools.png",
+      "caption": "Live streaming local browser with DevTools Network drawer, JSON payloads, and one-click Ask agent"
+    },
+    {
+      "path": "screenshots/pin-and-ask.png",
+      "caption": "DOM Point-and-Ask pinning an element with its CSS box model, selector, computed styles, and note for the agent"
+    },
+    {
+      "path": "screenshots/visual-diff.png",
+      "caption": "Before/after visual diff with split slider, diff overlay, side-by-side comparison, and changed-region summary"
+    }
+  ],
   "canvas": {
     "host": "host.ts",
     "view": "dist/view.js"
