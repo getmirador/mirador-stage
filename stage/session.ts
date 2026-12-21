@@ -74,6 +74,9 @@ export interface LiveFramePollResult {
   failedNetworkCount: number;
 }
 
+/** Chrome answers nothing for a page behind another in its window, where a popup puts the page that opened it. */
+const bringToFront = (page: ManagedPage): Promise<unknown> => page.send("Page.bringToFront").catch(() => {});
+
 /**
  * Stateful, persistent CDP browser session for one workspace + auth profile:
  * keeps cookies, localStorage, open modals, scroll position, navigation history,
@@ -1096,8 +1099,8 @@ export class LivePageSession {
       if (closePrevious) await prev.close().catch(() => {});
       else await prev.detach().catch(() => {});
     }
+    await bringToFront(nextPage);
     await this.wirePage(nextPage);
-    await nextPage.send("Page.bringToFront").catch(() => {});
     await applyPageEmulation(nextPage, this.viewport, this.theme, this.emulation);
   }
 
@@ -1128,15 +1131,20 @@ export class LivePageSession {
   }
 
   private async ensureTargetDiscovery(): Promise<void> {
-    if (this.offTargetEvents.length > 0) return;
     await this.pool.enableTargetDiscovery();
+    for (const off of this.offTargetEvents) off();
+    this.offTargetEvents = [];
     const recordTarget = (info: TargetInfo | undefined) => {
       if (!info || info.type !== "page") return;
       if (info.url === "about:blank" && info.targetId !== this.page?.targetId && !info.openerId) return;
       this.knownTabs.set(info.targetId, { url: info.url || "", title: info.title || "" });
     };
     this.offTargetEvents.push(
-      this.pool.onBrowserEvent("Target.targetCreated", (p) => recordTarget(p.targetInfo as TargetInfo | undefined)),
+      this.pool.onBrowserEvent("Target.targetCreated", (p) => {
+        const created = p.targetInfo as TargetInfo | undefined;
+        recordTarget(created);
+        if (this.page && created?.openerId === this.page.targetId) void bringToFront(this.page);
+      }),
       this.pool.onBrowserEvent("Target.targetInfoChanged", (p) => recordTarget(p.targetInfo as TargetInfo | undefined)),
       this.pool.onBrowserEvent("Target.targetDestroyed", (p) => {
         if (typeof p.targetId === "string") this.knownTabs.delete(p.targetId);
