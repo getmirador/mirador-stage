@@ -44,29 +44,60 @@ import { maskAddresses, maskUrl, withoutSecretHeaders } from "./secrets.ts";
 import { LivePageSession, type LiveFramePollResult, type LiveSnapResult } from "./session.ts";
 import { loadStageSuiteConfig } from "./suite.ts";
 
-const STATE_KEY = "stage:workspace-state:v1";
+/** What the workspace's conversations share, and the live state of clients that name no conversation, such as the phone. */
+const WORKSPACE_STATE_KEY = "stage:workspace-state:v1";
+const CONVERSATIONS_KEY = "stage:conversations:v1";
+const conversationStateKey = (conversationId: string) => `stage:conversation-state:v1:${conversationId}`;
+const MAX_CONVERSATION_STATES = 30;
 const MAX_ROUTES = 12;
 const MAX_FLOWS = 24;
 const MAX_CACHE_FILES = 80;
 const MAX_PUBLISHED_FILES = 400;
 
-interface PersistedWorkspaceState {
-  url: string;
+/** Whose live page and state an operation works on: the conversation's own, or the workspace's for a client that names none. */
+export interface StageScope {
+  workspaceId: string;
+  conversationId: string | null;
+  storage: CanvasPluginStorage;
+}
+
+interface SharedState {
   routes: StageRoute[];
+  watchTurns: boolean;
+  baselines: Record<string, StageShot>;
+  profiles: string[];
+  keepsSecrets: boolean;
+  flows: StageFlow[];
+}
+
+interface LiveState {
+  url: string;
   selectedViewports: string[];
   themeMode: ThemeMode;
-  watchTurns: boolean;
   shots: StageShot[];
-  baselines: Record<string, StageShot>;
   diffs: ShotDiff[];
   pins: StagePin[];
   lastTurnAutoDiffAt: number | null;
   activeProfile: string;
-  profiles: string[];
   emulation: EmulationConfig;
-  keepsSecrets: boolean;
-  flows: StageFlow[];
 }
+
+type PersistedState = SharedState & LiveState;
+
+/** A conversation with a live state of its own, and the images that state shows, which pruning the cache keeps. */
+interface KeptConversation {
+  conversationId: string;
+  images: string[];
+}
+
+const keyOf = ({ workspaceId, conversationId }: Pick<StageScope, "workspaceId" | "conversationId">) => `${workspaceId}::${conversationId ?? ""}`;
+
+const imagesShownIn = ({ shots, diffs, pins }: Pick<LiveState, "shots" | "diffs" | "pins">): string[] =>
+  [
+    ...shots.map(({ imagePath }) => imagePath),
+    ...diffs.flatMap(({ beforeImagePath, afterImagePath, diffImagePath }) => [beforeImagePath, afterImagePath, diffImagePath]),
+    ...pins.flatMap(({ cropPath }) => (cropPath ? [cropPath] : [])),
+  ].map((path) => basename(path));
 
 export interface CaptureRequest {
   url?: string;
@@ -136,7 +167,44 @@ export interface LogsQuery {
   limit?: number;
 }
 
-function emptyState(): PersistedWorkspaceState {
+const keptConversations = (storage: CanvasPluginStorage) => (storage.get(CONVERSATIONS_KEY) as KeptConversation[] | undefined) ?? [];
+
+function readState(raw: unknown): PersistedState {
+  if (!raw || typeof raw !== "object") return emptyState();
+  const s = raw as Partial<PersistedState>;
+  const rawEm = s.emulation && typeof s.emulation === "object" ? (s.emulation as Partial<EmulationConfig>) : {};
+  const activeProfile = typeof s.activeProfile === "string" && s.activeProfile.trim() ? sanitizeProfileName(s.activeProfile) : "default";
+  const profilesSet = new Set<string>(["default", activeProfile]);
+  if (Array.isArray(s.profiles)) {
+    for (const p of s.profiles) {
+      if (typeof p === "string" && p.trim()) profilesSet.add(sanitizeProfileName(p));
+    }
+  }
+  return {
+    url: typeof s.url === "string" ? s.url : "",
+    routes: Array.isArray(s.routes) ? s.routes : [],
+    selectedViewports: Array.isArray(s.selectedViewports) && s.selectedViewports.length > 0 ? s.selectedViewports : [...DEFAULT_VIEWPORT_IDS],
+    themeMode: s.themeMode === "light" || s.themeMode === "dark" || s.themeMode === "both" ? s.themeMode : "both",
+    watchTurns: Boolean(s.watchTurns),
+    shots: Array.isArray(s.shots) ? s.shots : [],
+    baselines: s.baselines && typeof s.baselines === "object" ? s.baselines : {},
+    diffs: Array.isArray(s.diffs) ? s.diffs : [],
+    pins: Array.isArray(s.pins) ? s.pins : [],
+    lastTurnAutoDiffAt: typeof s.lastTurnAutoDiffAt === "number" ? s.lastTurnAutoDiffAt : null,
+    activeProfile,
+    profiles: Array.from(profilesSet),
+    emulation: {
+      throttle: rawEm.throttle === "fast-3g" || rawEm.throttle === "slow-3g" || rawEm.throttle === "offline" ? rawEm.throttle : "online",
+      reducedMotion: Boolean(rawEm.reducedMotion),
+      extraHeaders: rawEm.extraHeaders && typeof rawEm.extraHeaders === "object" ? { ...rawEm.extraHeaders } : {},
+      mocks: Array.isArray(rawEm.mocks) ? rawEm.mocks : [],
+    },
+    keepsSecrets: s.keepsSecrets !== false,
+    flows: Array.isArray(s.flows) ? s.flows : [],
+  };
+}
+
+function emptyState(): PersistedState {
   return {
     url: "",
     routes: [],
@@ -171,6 +239,46 @@ function keepBaseline(baselines: Record<string, StageShot>, key: string, shot: S
   baselines[key] = shot;
 }
 
+const maskedBaselineKey = (key: string) =>
+  key.startsWith("flow:") ? key : key.replace(/^(.*)(\|[^|]*\|[^|]*)$/s, (_, url: string, viewportAndTheme: string) => maskUrl(url) + viewportAndTheme);
+
+function withoutSecretsShared(shared: SharedState): SharedState {
+  const masked = maskAddresses(shared);
+  return {
+    ...masked,
+    routes: masked.routes.filter(({ url }, index, routes) => routes.findIndex((route) => route.url === url) === index),
+    baselines: Object.fromEntries(Object.entries(masked.baselines).map(([key, shot]) => [maskedBaselineKey(key), shot])),
+  };
+}
+
+function withoutSecretsLive(live: LiveState): LiveState {
+  const masked = maskAddresses(live);
+  return {
+    ...masked,
+    emulation: { ...masked.emulation, extraHeaders: withoutSecretHeaders(live.emulation.extraHeaders) },
+  };
+}
+
+function splitPersisted(state: PersistedState): { shared: SharedState; live: LiveState } {
+  const { routes, watchTurns, baselines, profiles, keepsSecrets, flows, ...live } = state;
+  return {
+    shared: {
+      routes,
+      watchTurns,
+      profiles,
+      keepsSecrets,
+      flows,
+      baselines: Object.fromEntries(Object.entries(baselines).map(([k, shot]) => [k, stripShotData(shot)])),
+    },
+    live: {
+      ...live,
+      shots: live.shots.map(stripShotData),
+      diffs: live.diffs.map(stripDiffData),
+      pins: live.pins.map(stripPinData),
+    },
+  };
+}
+
 function stripShotData(shot: StageShot): StageShot {
   const { imageDataUrl: _ignored, ...rest } = shot;
   // Trim oversized response bodies in persisted tab state; full bodies stay on live session.
@@ -188,20 +296,6 @@ function stripShotData(shot: StageShot): StageShot {
 function stripDiffData(diff: ShotDiff): ShotDiff {
   const { beforeImageDataUrl: _b, afterImageDataUrl: _a, diffImageDataUrl: _d, ...rest } = diff;
   return rest;
-}
-
-const maskedBaselineKey = (key: string) =>
-  key.startsWith("flow:") ? key : key.replace(/^(.*)(\|[^|]*\|[^|]*)$/s, (_, url: string, viewportAndTheme: string) => maskUrl(url) + viewportAndTheme);
-
-/** What is saved while secrets aren't kept: addresses with theirs masked, and none of the extra headers that hold one. */
-function withoutSecrets(state: PersistedWorkspaceState): PersistedWorkspaceState {
-  const masked = maskAddresses(state);
-  return {
-    ...masked,
-    routes: masked.routes.filter(({ url }, index, routes) => routes.findIndex((route) => route.url === url) === index),
-    baselines: Object.fromEntries(Object.entries(masked.baselines).map(([key, shot]) => [maskedBaselineKey(key), shot])),
-    emulation: { ...masked.emulation, extraHeaders: withoutSecretHeaders(state.emulation.extraHeaders) },
-  };
 }
 
 function stripPinData(pin: StagePin): StagePin {
@@ -252,24 +346,26 @@ export function hydrateItemData(data: StageCanvasItemData): StageCanvasItemData 
 }
 
 interface VisibleChromeHandle {
+  openedIn: string | null;
   profile: string;
   url: string;
   close: () => Promise<void>;
 }
 
-/** Manages per-workspace Stage state, isolated browser profiles, persistent live sessions, captures, visual diffs, flows, and turn watching. */
+/** Manages each conversation's live page, captures, visual diffs and turn watching, on the browser profiles, baselines and flows its workspace shares. */
 export class StageController {
   private readonly pools = new Map<string, CdpBrowserPool>();
   private readonly sessions = new Map<string, LivePageSession>();
   private readonly visibleChromes = new Map<string, VisibleChromeHandle>();
   private readonly browser: StageBrowser;
-  private readonly capturingWorkspaces = new Set<string>();
+  private readonly capturing = new Set<string>();
   private readonly lastErrors = new Map<string, string | null>();
-  private readonly conversationWorkspaces = new Map<string, string>();
   private readonly turnLocks = new Map<string, Promise<void>>();
   private readonly turnBaselines = new Map<string, Record<string, StageShot>>();
-  /** The whole state of each workspace that doesn't save secrets, so its pages and headers work until Stage restarts. */
-  private readonly unsavedSecrets = new Map<string, PersistedWorkspaceState>();
+  /** Full workspace state (shared fields + no-conversation live state) while keepsSecrets is off. */
+  private readonly unsavedWorkspace = new Map<string, PersistedState>();
+  /** Full per-conversation live state while keepsSecrets is off, keyed by workspaceId::conversationId. */
+  private readonly unsavedLive = new Map<string, LiveState>();
 
   constructor(
     browser?: StageBrowser,
@@ -324,13 +420,12 @@ export class StageController {
 
   private poolFor(workspaceId: string, profileName = "default"): CdpBrowserPool {
     const profile = sanitizeProfileName(profileName);
-    const visible = this.visibleChromes.get(workspaceId);
-    if (visible && visible.profile === profile) {
+    const key = this.poolKey(workspaceId, profile);
+    if (this.visibleChromes.has(key)) {
       throw new Error(
         `Visible Chrome is currently open on profile "${profile}". Close Chrome or click "Reconnect Stage" to resume headless control.`,
       );
     }
-    const key = this.poolKey(workspaceId, profile);
     let pool = this.pools.get(key);
     if (!pool) {
       pool = new CdpBrowserPool(this.profileDirFor(workspaceId, profile));
@@ -339,32 +434,51 @@ export class StageController {
     return pool;
   }
 
-  private sessionFor(workspaceId: string, profileName = "default"): LivePageSession {
+  private sessionKey({ workspaceId, conversationId }: StageScope, profileName: string): string {
+    return `${this.poolKey(workspaceId, profileName)}::${conversationId ?? ""}`;
+  }
+
+  private sessionFor(scope: StageScope, profileName = "default"): LivePageSession {
     const profile = sanitizeProfileName(profileName);
-    const key = this.poolKey(workspaceId, profile);
+    const key = this.sessionKey(scope, profile);
     let session = this.sessions.get(key);
     if (!session) {
-      session = new LivePageSession(this.poolFor(workspaceId, profile), this.cacheDirFor(workspaceId), profile);
+      session = new LivePageSession(this.poolFor(scope.workspaceId, profile), this.cacheDirFor(scope.workspaceId), profile);
       this.sessions.set(key, session);
     }
     return session;
   }
 
-  private activeSessionFor(workspaceId: string, storage: CanvasPluginStorage, overrideProfile?: string): LivePageSession | undefined {
-    const profile = sanitizeProfileName(overrideProfile ?? this.readPersisted(workspaceId, storage).activeProfile);
-    return this.sessions.get(this.poolKey(workspaceId, profile));
+  private activeSessionFor(scope: StageScope, overrideProfile?: string): LivePageSession | undefined {
+    const profile = sanitizeProfileName(overrideProfile ?? this.readPersisted(scope).activeProfile);
+    return this.sessions.get(this.sessionKey(scope, profile));
+  }
+
+  /** Stops the profile's Chrome, and with it the live pages of every conversation of the workspace that are open in it. */
+  private async closeBrowserOf(workspaceId: string, profile: string): Promise<void> {
+    const key = this.poolKey(workspaceId, profile);
+    const open = [...this.sessions].filter(([sessionKey]) => sessionKey.startsWith(`${key}::`));
+    for (const [sessionKey] of open) this.sessions.delete(sessionKey);
+    const pool = this.pools.get(key);
+    if (pool) this.pools.delete(key);
+    for (const [, session] of open) {
+      await session.close().catch(() => {});
+    }
+    if (pool) {
+      await pool.close().catch(() => {});
+    }
   }
 
   /** What names a page in the title of what Stage publishes of it. */
-  titleLabelOf(workspaceId: string, storage: CanvasPluginStorage, url: string): string {
+  titleLabelOf(scope: StageScope, url: string): string {
     const label = routeLabelOf(url);
-    return this.readPersisted(workspaceId, storage).keepsSecrets ? label : maskUrl(label);
+    return this.readPersisted(scope).keepsSecrets ? label : maskUrl(label);
   }
 
   /** Copies referenced PNGs into a durable published/ folder so rolling workspace cache pruning never breaks canvas items. */
-  preserveItemMedia(workspaceId: string, storage: CanvasPluginStorage, shown: StageCanvasItemData): StageCanvasItemData {
-    const data = this.readPersisted(workspaceId, storage).keepsSecrets ? shown : maskAddresses(shown);
-    const pubDir = this.publishedDirFor(workspaceId);
+  preserveItemMedia(scope: StageScope, shown: StageCanvasItemData): StageCanvasItemData {
+    const data = this.readPersisted(scope).keepsSecrets ? shown : maskAddresses(shown);
+    const pubDir = this.publishedDirFor(scope.workspaceId);
     const copyToPublished = (srcPath: string | null | undefined, prefix: string): string | undefined => {
       if (!srcPath || !existsSync(srcPath)) return srcPath ?? undefined;
       if (srcPath.startsWith(pubDir)) return srcPath;
@@ -404,65 +518,101 @@ export class StageController {
     return hydrateItemData({ ...data, shots: nextShots, pins: nextPins });
   }
 
-  linkConversation(conversationId: string, workspaceId: string) {
-    this.conversationWorkspaces.set(conversationId, workspaceId);
+  readPersisted(scope: StageScope): PersistedState {
+    const { workspaceId, conversationId, storage } = scope;
+    const workspace = readState(structuredClone(this.unsavedWorkspace.get(workspaceId)) ?? storage.get(WORKSPACE_STATE_KEY));
+    if (conversationId === null) return workspace;
+    const saved = structuredClone(this.unsavedLive.get(keyOf(scope))) ?? storage.get(conversationStateKey(conversationId));
+    const { routes, watchTurns, baselines, profiles, keepsSecrets, flows } = workspace;
+    const own = saved ? readState(saved) : { ...emptyState(), selectedViewports: workspace.selectedViewports, themeMode: workspace.themeMode, activeProfile: workspace.activeProfile };
+    const activeProfile = profiles.includes(own.activeProfile) ? own.activeProfile : "default";
+    return { ...own, activeProfile, routes, watchTurns, baselines, profiles, keepsSecrets, flows };
   }
 
-  readPersisted(workspaceId: string, storage: CanvasPluginStorage): PersistedWorkspaceState {
-    const raw = structuredClone(this.unsavedSecrets.get(workspaceId)) ?? storage.get(STATE_KEY);
-    if (!raw || typeof raw !== "object") return emptyState();
-    const s = raw as Partial<PersistedWorkspaceState>;
-    const rawEm = s.emulation && typeof s.emulation === "object" ? (s.emulation as Partial<EmulationConfig>) : {};
-    const activeProfile = typeof s.activeProfile === "string" && s.activeProfile.trim() ? sanitizeProfileName(s.activeProfile) : "default";
-    const profilesSet = new Set<string>(["default", activeProfile]);
-    if (Array.isArray(s.profiles)) {
-      for (const p of s.profiles) {
-        if (typeof p === "string" && p.trim()) profilesSet.add(sanitizeProfileName(p));
+  private writePersisted(scope: StageScope, state: PersistedState) {
+    const { workspaceId, conversationId, storage } = scope;
+    const prevWorkspaceRaw = structuredClone(this.unsavedWorkspace.get(workspaceId)) ?? storage.get(WORKSPACE_STATE_KEY);
+    const prevWorkspace = readState(prevWorkspaceRaw);
+    const wasKeepingSecrets = prevWorkspace.keepsSecrets;
+    const { shared, live } = splitPersisted(state);
+    const fullWorkspace: PersistedState =
+      conversationId === null
+        ? { ...live, ...shared }
+        : {
+            ...prevWorkspace,
+            activeProfile: shared.profiles.includes(prevWorkspace.activeProfile) ? prevWorkspace.activeProfile : "default",
+            ...shared,
+          };
+
+    if (shared.keepsSecrets) {
+      this.unsavedWorkspace.delete(workspaceId);
+      storage.set(WORKSPACE_STATE_KEY, fullWorkspace);
+      if (conversationId !== null) {
+        this.unsavedLive.delete(keyOf(scope));
+        storage.set(conversationStateKey(conversationId), live);
+        this.keepConversation(scope, { conversationId, images: imagesShownIn(live) });
+      }
+      if (!wasKeepingSecrets) {
+        const prefix = `${workspaceId}::`;
+        const keptIds = new Set(keptConversations(storage).map((k) => k.conversationId));
+        for (const [entryKey, savedLive] of [...this.unsavedLive]) {
+          if (!entryKey.startsWith(prefix)) continue;
+          const otherId = entryKey.slice(prefix.length);
+          this.unsavedLive.delete(entryKey);
+          if (!otherId || otherId === conversationId || !keptIds.has(otherId)) continue;
+          storage.set(conversationStateKey(otherId), savedLive);
+        }
+      }
+    } else {
+      this.unsavedWorkspace.set(workspaceId, structuredClone(fullWorkspace));
+      const { shared: wsShared, live: wsLive } = splitPersisted(fullWorkspace);
+      storage.set(WORKSPACE_STATE_KEY, { ...withoutSecretsLive(wsLive), ...withoutSecretsShared(wsShared) });
+      if (conversationId !== null) {
+        this.unsavedLive.set(keyOf(scope), structuredClone(live));
+        storage.set(conversationStateKey(conversationId), withoutSecretsLive(live));
+        this.keepConversation(scope, { conversationId, images: imagesShownIn(live) });
+      }
+      if (wasKeepingSecrets) {
+        for (const kept of keptConversations(storage)) {
+          if (kept.conversationId === conversationId) continue;
+          const otherKey = keyOf({ workspaceId, conversationId: kept.conversationId });
+          const rawOther = this.unsavedLive.get(otherKey) ?? storage.get(conversationStateKey(kept.conversationId));
+          if (!rawOther || typeof rawOther !== "object") continue;
+          const otherLive = splitPersisted(readState(rawOther)).live;
+          this.unsavedLive.set(otherKey, structuredClone(otherLive));
+          storage.set(conversationStateKey(kept.conversationId), withoutSecretsLive(otherLive));
+        }
       }
     }
-    return {
-      url: typeof s.url === "string" ? s.url : "",
-      routes: Array.isArray(s.routes) ? s.routes : [],
-      selectedViewports: Array.isArray(s.selectedViewports) && s.selectedViewports.length > 0 ? s.selectedViewports : [...DEFAULT_VIEWPORT_IDS],
-      themeMode: s.themeMode === "light" || s.themeMode === "dark" || s.themeMode === "both" ? s.themeMode : "both",
-      watchTurns: Boolean(s.watchTurns),
-      shots: Array.isArray(s.shots) ? s.shots : [],
-      baselines: s.baselines && typeof s.baselines === "object" ? s.baselines : {},
-      diffs: Array.isArray(s.diffs) ? s.diffs : [],
-      pins: Array.isArray(s.pins) ? s.pins : [],
-      lastTurnAutoDiffAt: typeof s.lastTurnAutoDiffAt === "number" ? s.lastTurnAutoDiffAt : null,
-      activeProfile,
-      profiles: Array.from(profilesSet),
-      emulation: {
-        throttle:
-          rawEm.throttle === "fast-3g" || rawEm.throttle === "slow-3g" || rawEm.throttle === "offline"
-            ? rawEm.throttle
-            : "online",
-        reducedMotion: Boolean(rawEm.reducedMotion),
-        extraHeaders: rawEm.extraHeaders && typeof rawEm.extraHeaders === "object" ? { ...rawEm.extraHeaders } : {},
-        mocks: Array.isArray(rawEm.mocks) ? rawEm.mocks : [],
-      },
-      keepsSecrets: s.keepsSecrets !== false,
-      flows: Array.isArray(s.flows) ? s.flows : [],
-    };
+    this.pruneCache(scope);
   }
 
-  private writePersisted(workspaceId: string, storage: CanvasPluginStorage, state: PersistedWorkspaceState) {
-    const clean: PersistedWorkspaceState = {
-      ...state,
-      shots: state.shots.map(stripShotData),
-      baselines: Object.fromEntries(Object.entries(state.baselines).map(([k, shot]) => [k, stripShotData(shot)])),
-      diffs: state.diffs.map(stripDiffData),
-      pins: state.pins.map(stripPinData),
-    };
-    if (clean.keepsSecrets) this.unsavedSecrets.delete(workspaceId);
-    else this.unsavedSecrets.set(workspaceId, structuredClone(clean));
-    storage.set(STATE_KEY, clean.keepsSecrets ? clean : withoutSecrets(clean));
-    this.pruneCache(workspaceId, clean);
+  /** Mirador tells no plugin of a deleted conversation, so only the states written last are kept. */
+  private keepConversation({ workspaceId, storage }: StageScope, written: KeptConversation) {
+    const others = keptConversations(storage).filter(({ conversationId }) => conversationId !== written.conversationId);
+    const newestFirst = [written, ...others];
+    storage.set(CONVERSATIONS_KEY, newestFirst.slice(0, MAX_CONVERSATION_STATES));
+    newestFirst.slice(MAX_CONVERSATION_STATES).forEach(({ conversationId }) => {
+      storage.set(conversationStateKey(conversationId), undefined);
+      this.closePagesOf(workspaceId, conversationId);
+    });
   }
 
-  listFlows(workspaceId: string, workspaceFolder: string | undefined, storage: CanvasPluginStorage): { flows: StageFlow[]; hasSuiteConfig: boolean } {
-    const state = this.readPersisted(workspaceId, storage);
+  private closePagesOf(workspaceId: string, conversationId: string) {
+    const key = keyOf({ workspaceId, conversationId });
+    this.turnBaselines.delete(key);
+    this.lastErrors.delete(key);
+    this.unsavedLive.delete(key);
+    [...this.sessions]
+      .filter(([sessionKey]) => sessionKey.startsWith(`${workspaceId}::`) && sessionKey.endsWith(`::${conversationId}`))
+      .forEach(([sessionKey, session]) => {
+        this.sessions.delete(sessionKey);
+        void session.close().catch(() => {});
+      });
+  }
+
+  listFlows(scope: StageScope, workspaceFolder?: string): { flows: StageFlow[]; hasSuiteConfig: boolean } {
+    const state = this.readPersisted(scope);
     let configFlows: StageFlow[] = [];
     let hasSuiteConfig = false;
     try {
@@ -479,14 +629,14 @@ export class StageController {
     return { flows: [...configFlows, ...saved], hasSuiteConfig };
   }
 
-  tabState(workspaceId: string, workspaceName: string, storage: CanvasPluginStorage, workspaceFolder?: string): StageTabState {
-    const state = this.readPersisted(workspaceId, storage);
-    const live = this.sessions.get(this.poolKey(workspaceId, state.activeProfile))?.info ?? null;
-    const visible = this.visibleChromes.get(workspaceId);
+  tabState(scope: StageScope, workspaceName: string, workspaceFolder?: string): StageTabState {
+    const state = this.readPersisted(scope);
+    const live = this.sessions.get(this.sessionKey(scope, state.activeProfile))?.info ?? null;
+    const visible = this.visibleChromes.get(this.poolKey(scope.workspaceId, state.activeProfile));
     const visibleChrome: VisibleChromeStatus | null = visible
       ? { open: true, profile: visible.profile, url: visible.url }
       : null;
-    const { flows, hasSuiteConfig } = this.listFlows(workspaceId, workspaceFolder, storage);
+    const { flows, hasSuiteConfig } = this.listFlows(scope, workspaceFolder);
 
     return {
       workspaceName,
@@ -496,8 +646,8 @@ export class StageController {
       selectedViewports: state.selectedViewports,
       themeMode: state.themeMode,
       watchTurns: state.watchTurns,
-      capturing: this.capturingWorkspaces.has(workspaceId),
-      lastError: this.lastErrors.get(workspaceId) ?? null,
+      capturing: this.capturing.has(keyOf(scope)),
+      lastError: this.lastErrors.get(keyOf(scope)) ?? null,
       shots: state.shots.map(hydrateShot),
       baselineCount: Object.keys(state.baselines).length,
       diffs: state.diffs.map(hydrateDiff),
@@ -515,22 +665,21 @@ export class StageController {
   }
 
   setConfig(
-    workspaceId: string,
-    storage: CanvasPluginStorage,
-    patch: Partial<Pick<PersistedWorkspaceState, "url" | "selectedViewports" | "themeMode" | "watchTurns" | "keepsSecrets">>,
-  ): PersistedWorkspaceState {
-    const state = this.readPersisted(workspaceId, storage);
+    scope: StageScope,
+    patch: Partial<Pick<PersistedState, "url" | "selectedViewports" | "themeMode" | "watchTurns" | "keepsSecrets">>,
+  ): PersistedState {
+    const state = this.readPersisted(scope);
     if (patch.url !== undefined) state.url = patch.url;
     if (patch.selectedViewports !== undefined && patch.selectedViewports.length > 0) state.selectedViewports = patch.selectedViewports;
     if (patch.themeMode !== undefined) state.themeMode = patch.themeMode;
     if (patch.watchTurns !== undefined) state.watchTurns = patch.watchTurns;
     if (patch.keepsSecrets !== undefined) state.keepsSecrets = patch.keepsSecrets;
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
     return state;
   }
 
-  async setEmulation(workspaceId: string, storage: CanvasPluginStorage, patch: Partial<EmulationConfig>): Promise<EmulationConfig> {
-    const state = this.readPersisted(workspaceId, storage);
+  async setEmulation(scope: StageScope, patch: Partial<EmulationConfig>): Promise<EmulationConfig> {
+    const state = this.readPersisted(scope);
     const next: EmulationConfig = {
       throttle: patch.throttle ?? state.emulation.throttle,
       reducedMotion: patch.reducedMotion !== undefined ? patch.reducedMotion : state.emulation.reducedMotion,
@@ -538,18 +687,18 @@ export class StageController {
       mocks: patch.mocks !== undefined ? patch.mocks : state.emulation.mocks,
     };
     state.emulation = next;
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
 
-    const session = this.activeSessionFor(workspaceId, storage);
+    const session = this.activeSessionFor(scope);
     if (session?.isOpen) {
       const updated = await session.setEmulation(next);
-      if (updated) this.commitLiveResult(workspaceId, storage, updated);
+      if (updated) this.commitLiveResult(scope, updated);
     }
     return next;
   }
 
-  async addMockRule(workspaceId: string, storage: CanvasPluginStorage, rule: Omit<MockRouteRule, "id"> & { id?: string }): Promise<MockRouteRule> {
-    const state = this.readPersisted(workspaceId, storage);
+  async addMockRule(scope: StageScope, rule: Omit<MockRouteRule, "id"> & { id?: string }): Promise<MockRouteRule> {
+    const state = this.readPersisted(scope);
     const created: MockRouteRule = {
       id: rule.id?.trim() || `mock-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       urlPattern: rule.urlPattern.trim(),
@@ -563,122 +712,126 @@ export class StageController {
     };
     if (!created.urlPattern) throw new Error("Mock rule requires a urlPattern (e.g. */api/users*).");
     const mocks = [created, ...state.emulation.mocks.filter((m) => m.id !== created.id)].slice(0, 30);
-    await this.setEmulation(workspaceId, storage, { mocks });
+    await this.setEmulation(scope, { mocks });
     return created;
   }
 
-  async removeMockRule(workspaceId: string, storage: CanvasPluginStorage, mockId: string): Promise<void> {
-    const state = this.readPersisted(workspaceId, storage);
+  async removeMockRule(scope: StageScope, mockId: string): Promise<void> {
+    const state = this.readPersisted(scope);
     const mocks = state.emulation.mocks.filter((m) => m.id !== mockId);
-    await this.setEmulation(workspaceId, storage, { mocks });
+    await this.setEmulation(scope, { mocks });
   }
 
-  async toggleMockRule(workspaceId: string, storage: CanvasPluginStorage, mockId: string): Promise<void> {
-    const state = this.readPersisted(workspaceId, storage);
+  async toggleMockRule(scope: StageScope, mockId: string): Promise<void> {
+    const state = this.readPersisted(scope);
     const mocks = state.emulation.mocks.map((m) => (m.id === mockId ? { ...m, enabled: m.enabled === false } : m));
-    await this.setEmulation(workspaceId, storage, { mocks });
+    await this.setEmulation(scope, { mocks });
   }
 
-  async switchProfile(workspaceId: string, storage: CanvasPluginStorage, rawName: string): Promise<{ profile: string; profiles: string[] }> {
+  async switchProfile(scope: StageScope, rawName: string): Promise<{ profile: string; profiles: string[] }> {
     const profile = sanitizeProfileName(rawName);
-    const state = this.readPersisted(workspaceId, storage);
+    const state = this.readPersisted(scope);
     state.activeProfile = profile;
     if (!state.profiles.includes(profile)) state.profiles = [...state.profiles, profile];
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
     return { profile, profiles: state.profiles };
   }
 
-  async deleteProfile(workspaceId: string, storage: CanvasPluginStorage, rawName: string): Promise<void> {
+  async deleteProfile(scope: StageScope, rawName: string): Promise<void> {
     const profile = sanitizeProfileName(rawName);
     if (profile === "default") throw new Error('The "default" profile cannot be deleted; use Clear session instead.');
-    const key = this.poolKey(workspaceId, profile);
-    const session = this.sessions.get(key);
-    if (session) {
-      await session.close().catch(() => {});
-      this.sessions.delete(key);
+    const key = this.poolKey(scope.workspaceId, profile);
+    const visible = this.visibleChromes.get(key);
+    if (visible) {
+      this.visibleChromes.delete(key);
+      await visible.close().catch(() => {});
     }
-    const pool = this.pools.get(key);
-    if (pool) {
-      await pool.close().catch(() => {});
-      this.pools.delete(key);
-    }
-    const dir = this.profileDirFor(workspaceId, profile);
+    await this.closeBrowserOf(scope.workspaceId, profile);
+    const dir = this.profileDirFor(scope.workspaceId, profile);
     try {
       rmSync(dir, { recursive: true, force: true });
     } catch {
       // Best-effort profile folder cleanup.
     }
-    const state = this.readPersisted(workspaceId, storage);
+    const state = this.readPersisted(scope);
     state.profiles = state.profiles.filter((p) => p !== profile);
     if (state.activeProfile === profile) state.activeProfile = "default";
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
   }
 
   async openVisibleChromeForLogin(
-    workspaceId: string,
-    storage: CanvasPluginStorage,
+    scope: StageScope,
     rawUrl?: string,
     onExited?: () => void,
   ): Promise<VisibleChromeStatus> {
-    const state = this.readPersisted(workspaceId, storage);
+    const { workspaceId, conversationId } = scope;
+    const state = this.readPersisted(scope);
     const profile = state.activeProfile;
-    const existing = this.visibleChromes.get(workspaceId);
+    const key = this.poolKey(workspaceId, profile);
+    const existing = this.visibleChromes.get(key);
     if (existing) {
       return { open: true, profile: existing.profile, url: existing.url };
     }
 
     const url = rawUrl?.trim() ? normalizeUrl(rawUrl) : state.url ? normalizeUrl(state.url) : "about:blank";
-    const key = this.poolKey(workspaceId, profile);
-
-    // Gracefully stop the headless Chromium for this profile so SingletonLock is released cleanly.
-    const session = this.sessions.get(key);
-    if (session) {
-      await session.close().catch(() => {});
-      this.sessions.delete(key);
-    }
-    const pool = this.pools.get(key);
-    if (pool) {
-      await pool.close().catch(() => {});
-      this.pools.delete(key);
-    }
-
-    const profileDir = this.profileDirFor(workspaceId, profile);
-    const launched = launchVisibleChrome(profileDir, url);
-    const handle: VisibleChromeHandle = { profile, url, close: launched.close };
-    this.visibleChromes.set(workspaceId, handle);
-
-    void launched.proc.exited.then(() => {
-      if (this.visibleChromes.get(workspaceId) === handle) {
-        this.visibleChromes.delete(workspaceId);
-        onExited?.();
+    let cancelled = false;
+    const placeholder: VisibleChromeHandle = {
+      openedIn: conversationId,
+      profile,
+      url,
+      close: async () => {
+        cancelled = true;
+      },
+    };
+    this.visibleChromes.set(key, placeholder);
+    try {
+      // The headless Chromium has to stop first: it holds the profile folder's SingletonLock.
+      await this.closeBrowserOf(workspaceId, profile);
+      if (cancelled || this.visibleChromes.get(key) !== placeholder) {
+        return { open: false, profile, url };
       }
-    });
+      const profileDir = this.profileDirFor(workspaceId, profile);
+      const launched = launchVisibleChrome(profileDir, url);
+      const handle: VisibleChromeHandle = { openedIn: conversationId, profile, url, close: launched.close };
+      this.visibleChromes.set(key, handle);
 
-    return { open: true, profile, url };
+      void launched.proc.exited.then(() => {
+        if (this.visibleChromes.get(key) === handle) {
+          this.visibleChromes.delete(key);
+          onExited?.();
+        }
+      });
+
+      return { open: true, profile, url };
+    } catch (error) {
+      if (this.visibleChromes.get(key) === placeholder) this.visibleChromes.delete(key);
+      throw error;
+    }
   }
 
-  async reconnectFromVisibleChrome(workspaceId: string, storage: CanvasPluginStorage): Promise<LiveSnapResult | null> {
-    const handle = this.visibleChromes.get(workspaceId);
+  async reconnectFromVisibleChrome(scope: StageScope): Promise<LiveSnapResult | null> {
+    const key = this.poolKey(scope.workspaceId, this.readPersisted(scope).activeProfile);
+    const handle = this.visibleChromes.get(key);
     if (handle) {
-      this.visibleChromes.delete(workspaceId);
+      this.visibleChromes.delete(key);
       await handle.close().catch(() => {});
     }
-    const state = this.readPersisted(workspaceId, storage);
-    const targetUrl = handle?.url && handle.url !== "about:blank" ? handle.url : state.url;
+    const loginUrl = handle?.openedIn === scope.conversationId && handle.url !== "about:blank" ? handle.url : "";
+    const targetUrl = loginUrl || this.readPersisted(scope).url;
     if (!targetUrl) return null;
-    const res = await this.liveOpen(workspaceId, storage, targetUrl);
+    const res = await this.liveOpen(scope, targetUrl);
     return res;
   }
 
-  addRoute(workspaceId: string, storage: CanvasPluginStorage, rawUrl: string, label?: string): StageRoute {
+  addRoute(scope: StageScope, rawUrl: string, label?: string): StageRoute {
     const url = normalizeUrl(rawUrl);
-    const state = this.readPersisted(workspaceId, storage);
+    const state = this.readPersisted(scope);
     state.routes = withFullAddress(state.routes, url);
     const existing = state.routes.find((r) => r.url === url);
     if (existing) {
       if (label?.trim()) existing.label = label.trim();
       state.url = url;
-      this.writePersisted(workspaceId, storage, state);
+      this.writePersisted(scope, state);
       return existing;
     }
     const route: StageRoute = {
@@ -688,24 +841,23 @@ export class StageController {
     };
     state.routes = [route, ...state.routes].slice(0, MAX_ROUTES);
     state.url = url;
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
     return route;
   }
 
-  removeRoute(workspaceId: string, storage: CanvasPluginStorage, routeId: string) {
-    const state = this.readPersisted(workspaceId, storage);
+  removeRoute(scope: StageScope, routeId: string) {
+    const state = this.readPersisted(scope);
     state.routes = state.routes.filter((r) => r.id !== routeId);
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
   }
 
   saveFlow(
-    workspaceId: string,
-    storage: CanvasPluginStorage,
+    scope: StageScope,
     flow: { id?: string; name: string; url?: string; steps: ActStep[]; viewports?: string[]; theme?: ThemeMode },
   ): StageFlow {
     const name = flow.name.trim();
     if (!name) throw new Error("Flow name cannot be empty.");
-    const state = this.readPersisted(workspaceId, storage);
+    const state = this.readPersisted(scope);
     const entry: StageFlow = {
       id: flow.id?.trim() || `flow-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name,
@@ -716,24 +868,23 @@ export class StageController {
       source: "saved",
     };
     state.flows = [entry, ...state.flows.filter((f) => f.id !== entry.id)].slice(0, MAX_FLOWS);
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
     return entry;
   }
 
-  removeFlow(workspaceId: string, storage: CanvasPluginStorage, flowId: string) {
-    const state = this.readPersisted(workspaceId, storage);
+  removeFlow(scope: StageScope, flowId: string) {
+    const state = this.readPersisted(scope);
     state.flows = state.flows.filter((f) => f.id !== flowId);
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
   }
 
   /** Applies a live interaction result back into workspace state (replacing/prepending the live shot and recomputing diffs). */
   private commitLiveResult(
-    workspaceId: string,
-    storage: CanvasPluginStorage,
+    scope: StageScope,
     result: LiveSnapResult,
     options: { saveAsBaseline?: boolean; flowId?: string; openedUrl?: string } = {},
   ): { shot: StageShot; live: LiveSessionInfo; diffs: ShotDiff[] } {
-    const next = this.readPersisted(workspaceId, storage);
+    const next = this.readPersisted(scope);
     next.url = result.shot.url;
     if (options.openedUrl) next.routes = withRoute(next.routes, normalizeUrl(options.openedUrl));
     const others = next.shots.filter(
@@ -745,40 +896,37 @@ export class StageController {
       keepBaseline(next.baselines, baselineKey(result.shot.url, result.shot.viewport.id, result.shot.theme, options.flowId), result.shot);
       next.diffs = [];
     } else {
-      next.diffs = this.computeDiffs(workspaceId, next.shots, next.baselines, options.flowId);
+      next.diffs = this.computeDiffs(scope.workspaceId, next.shots, next.baselines, options.flowId);
     }
-    this.writePersisted(workspaceId, storage, next);
+    this.writePersisted(scope, next);
     return { shot: result.shot, live: result.live, diffs: next.diffs.map(hydrateDiff) };
   }
 
   private async runLiveAction(
-    workspaceId: string,
-    storage: CanvasPluginStorage,
-    fn: (session: LivePageSession, state: PersistedWorkspaceState) => Promise<LiveSnapResult>,
+    scope: StageScope,
+    fn: (session: LivePageSession, state: PersistedState) => Promise<LiveSnapResult>,
     options: { saveAsBaseline?: boolean; profile?: string; flowId?: string; openedUrl?: string } = {},
   ) {
-    this.capturingWorkspaces.add(workspaceId);
-    this.lastErrors.set(workspaceId, null);
+    this.capturing.add(keyOf(scope));
+    this.lastErrors.set(keyOf(scope), null);
     try {
-      const state = this.readPersisted(workspaceId, storage);
+      const state = this.readPersisted(scope);
       const profile = sanitizeProfileName(options.profile ?? state.activeProfile);
-      const session = this.sessionFor(workspaceId, profile);
+      const session = this.sessionFor(scope, profile);
       const result = await fn(session, state);
-      const committed = this.commitLiveResult(workspaceId, storage, result, options);
+      const committed = this.commitLiveResult(scope, result, options);
       return { ...committed, stepLog: result.stepLog };
     } catch (error) {
-      this.lastErrors.set(workspaceId, error instanceof Error ? error.message : String(error));
+      this.lastErrors.set(keyOf(scope), error instanceof Error ? error.message : String(error));
       throw error;
     } finally {
-      this.capturingWorkspaces.delete(workspaceId);
+      this.capturing.delete(keyOf(scope));
     }
   }
 
-  async liveOpen(workspaceId: string, storage: CanvasPluginStorage, rawUrl?: string, viewportId?: string, theme?: ThemeScheme) {
+  async liveOpen(scope: StageScope, rawUrl?: string, viewportId?: string, theme?: ThemeScheme) {
     const openedUrl = rawUrl?.trim() || undefined;
-    return this.runLiveAction(
-      workspaceId,
-      storage,
+    return this.runLiveAction(scope,
       async (session, state) => {
         const vp = parseViewport(viewportId ?? state.selectedViewports[0] ?? "desktop");
         const th: ThemeScheme = theme ?? (state.themeMode === "dark" ? "dark" : "light");
@@ -789,79 +937,78 @@ export class StageController {
   }
 
   async liveClick(
-    workspaceId: string,
-    storage: CanvasPluginStorage,
+    scope: StageScope,
     x: number,
     y: number,
     options?: { button?: "left" | "right" | "middle"; clickCount?: number; modifiers?: string[] },
   ) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.clickAt(x, y, options));
+    return this.runLiveAction(scope, (session) => session.clickAt(x, y, options));
   }
 
-  async liveDrag(workspaceId: string, storage: CanvasPluginStorage, fromX: number, fromY: number, toX: number, toY: number) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.dragBetween(fromX, fromY, toX, toY));
+  async liveDrag(scope: StageScope, fromX: number, fromY: number, toX: number, toY: number) {
+    return this.runLiveAction(scope, (session) => session.dragBetween(fromX, fromY, toX, toY));
   }
 
-  async liveHover(workspaceId: string, storage: CanvasPluginStorage, x: number, y: number) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.hoverAt(x, y));
+  async liveHover(scope: StageScope, x: number, y: number) {
+    return this.runLiveAction(scope, (session) => session.hoverAt(x, y));
   }
 
-  async liveMovePointerSilent(workspaceId: string, storage: CanvasPluginStorage, x: number, y: number): Promise<void> {
-    const session = this.activeSessionFor(workspaceId, storage);
+  async liveMovePointerSilent(scope: StageScope, x: number, y: number): Promise<void> {
+    const session = this.activeSessionFor(scope);
     if (session?.isOpen) await session.movePointerSilent(x, y);
   }
 
-  async liveType(workspaceId: string, storage: CanvasPluginStorage, text: string) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.typeText(text));
+  async liveType(scope: StageScope, text: string) {
+    return this.runLiveAction(scope, (session) => session.typeText(text));
   }
 
-  async livePress(workspaceId: string, storage: CanvasPluginStorage, key: string, modifiers?: string[]) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.pressKey(key, modifiers));
+  async livePress(scope: StageScope, key: string, modifiers?: string[]) {
+    return this.runLiveAction(scope, (session) => session.pressKey(key, modifiers));
   }
 
-  async liveScroll(workspaceId: string, storage: CanvasPluginStorage, deltaX: number, deltaY: number, x?: number, y?: number) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.scrollBy(deltaX, deltaY, x, y));
+  async liveScroll(scope: StageScope, deltaX: number, deltaY: number, x?: number, y?: number) {
+    return this.runLiveAction(scope, (session) => session.scrollBy(deltaX, deltaY, x, y));
   }
 
-  async liveBack(workspaceId: string, storage: CanvasPluginStorage) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.goBack());
+  async liveBack(scope: StageScope) {
+    return this.runLiveAction(scope, (session) => session.goBack());
   }
 
-  async liveForward(workspaceId: string, storage: CanvasPluginStorage) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.goForward());
+  async liveForward(scope: StageScope) {
+    return this.runLiveAction(scope, (session) => session.goForward());
   }
 
-  async liveReload(workspaceId: string, storage: CanvasPluginStorage) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.reload());
+  async liveReload(scope: StageScope) {
+    return this.runLiveAction(scope, (session) => session.reload());
   }
 
-  async liveConfigure(workspaceId: string, storage: CanvasPluginStorage, viewportId?: string, theme?: ThemeScheme) {
-    return this.runLiveAction(workspaceId, storage, (session) =>
+  async liveConfigure(scope: StageScope, viewportId?: string, theme?: ThemeScheme) {
+    return this.runLiveAction(scope, (session) =>
       session.configure(viewportId ? parseViewport(viewportId) : undefined, theme),
     );
   }
 
-  async liveNewTab(workspaceId: string, storage: CanvasPluginStorage, url?: string) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.newTab(url), { openedUrl: url?.trim() || undefined });
+  async liveNewTab(scope: StageScope, url?: string) {
+    return this.runLiveAction(scope, (session) => session.newTab(url), { openedUrl: url?.trim() || undefined });
   }
 
-  async liveSwitchTab(workspaceId: string, storage: CanvasPluginStorage, selector: { targetId?: string; index?: number; urlContains?: string }) {
-    return this.runLiveAction(workspaceId, storage, (session) => session.switchTab(selector));
+  async liveSwitchTab(scope: StageScope, selector: { targetId?: string; index?: number; urlContains?: string }) {
+    return this.runLiveAction(scope, (session) => session.switchTab(selector));
   }
 
-  async liveCloseTab(workspaceId: string, storage: CanvasPluginStorage, targetId?: string) {
-    const session = this.activeSessionFor(workspaceId, storage);
+  async liveCloseTab(scope: StageScope, targetId?: string) {
+    const session = this.activeSessionFor(scope);
     if (!session) return { ok: true };
     const res = await session.closeTab(targetId);
     if (res) {
-      const committed = this.commitLiveResult(workspaceId, storage, res);
+      const committed = this.commitLiveResult(scope, res);
       return { shotId: committed.shot.id, url: committed.shot.url };
     }
     return { ok: true };
   }
 
-  async pollLiveFrame(workspaceId: string, storage: CanvasPluginStorage, sinceSeq: number): Promise<LiveFramePollResult> {
-    const session = this.activeSessionFor(workspaceId, storage);
+  async pollLiveFrame(scope: StageScope, sinceSeq: number): Promise<LiveFramePollResult> {
+    const session = this.activeSessionFor(scope);
     if (!session) {
       return {
         active: false,
@@ -877,31 +1024,51 @@ export class StageController {
     return session.pollLiveFrame(sinceSeq);
   }
 
-  async stopLiveScreencast(workspaceId: string, storage: CanvasPluginStorage): Promise<void> {
-    const session = this.activeSessionFor(workspaceId, storage);
+  async stopLiveScreencast(scope: StageScope): Promise<void> {
+    const session = this.activeSessionFor(scope);
     if (session) await session.stopScreencast();
   }
 
-  async hoverInspect(workspaceId: string, storage: CanvasPluginStorage, x: number, y: number): Promise<HoverInspection | null> {
-    const session = this.activeSessionFor(workspaceId, storage);
+  async hoverInspect(scope: StageScope, x: number, y: number): Promise<HoverInspection | null> {
+    const session = this.activeSessionFor(scope);
     if (!session?.isOpen) return null;
     return session.hoverInspect(x, y);
   }
 
-  async liveClearSession(workspaceId: string, storage: CanvasPluginStorage) {
-    const session = this.activeSessionFor(workspaceId, storage);
-    if (session) await session.clearSession();
-    const state = this.readPersisted(workspaceId, storage);
+  async liveClearSession(scope: StageScope) {
+    const state = this.readPersisted(scope);
+    const session = this.activeSessionFor(scope);
+    if (session) {
+      await session.clearSession();
+    } else {
+      const pool = this.pools.get(this.poolKey(scope.workspaceId, state.activeProfile));
+      if (pool) {
+        const page = await pool.openPage({ persistent: true });
+        try {
+          await page.send("Network.enable").catch(() => {});
+          await page.send("Network.clearBrowserCookies").catch(() => {});
+          if (state.url && state.url.startsWith("http")) {
+            try {
+              const origin = new URL(state.url).origin;
+              await page.send("Storage.clearDataForOrigin", { origin, storageTypes: "all" }).catch(() => {});
+            } catch {
+              // Ignore malformed URL.
+            }
+          }
+          await page.send("Network.clearBrowserCache", {}, 1500).catch(() => {});
+        } finally {
+          await page.close().catch(() => {});
+        }
+      }
+    }
     state.shots = [];
     state.diffs = [];
     state.pins = [];
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
   }
 
-  async act(workspaceId: string, storage: CanvasPluginStorage, req: ActRequest) {
-    return this.runLiveAction(
-      workspaceId,
-      storage,
+  async act(scope: StageScope, req: ActRequest) {
+    return this.runLiveAction(scope,
       async (session, state) => {
         const viewport = req.viewport ? parseViewport(req.viewport) : session.info?.viewport ?? parseViewport(state.selectedViewports[0] ?? "desktop");
         const theme: ThemeScheme = req.theme ?? session.info?.theme ?? (state.themeMode === "dark" ? "dark" : "light");
@@ -918,13 +1085,11 @@ export class StageController {
     );
   }
 
-  async capture(workspaceId: string, storage: CanvasPluginStorage, req: CaptureRequest = {}): Promise<{ shots: StageShot[]; diffs: ShotDiff[] }> {
-    const state = this.readPersisted(workspaceId, storage);
+  async capture(scope: StageScope, req: CaptureRequest = {}): Promise<{ shots: StageShot[]; diffs: ShotDiff[] }> {
+    const state = this.readPersisted(scope);
     const profile = sanitizeProfileName(req.profile ?? state.activeProfile);
-    if (req.useLiveSession && this.sessions.get(this.poolKey(workspaceId, profile))?.isOpen) {
-      const res = await this.runLiveAction(
-        workspaceId,
-        storage,
+    if (req.useLiveSession && this.sessions.get(this.sessionKey(scope, profile))?.isOpen) {
+      const res = await this.runLiveAction(scope,
         (session) => session.snapshotCurrent({ fullPage: req.fullPage, durable: true }),
         { saveAsBaseline: req.saveAsBaseline, profile },
       );
@@ -936,18 +1101,18 @@ export class StageController {
     const themeMode = req.themeMode ?? state.themeMode;
     const themes = themesOf(themeMode);
 
-    this.capturingWorkspaces.add(workspaceId);
-    this.lastErrors.set(workspaceId, null);
+    this.capturing.add(keyOf(scope));
+    this.lastErrors.set(keyOf(scope), null);
 
     try {
-      const cacheDir = this.cacheDirFor(workspaceId);
-      const pool = this.poolFor(workspaceId, profile);
+      const cacheDir = this.cacheDirFor(scope.workspaceId);
+      const pool = this.poolFor(scope.workspaceId, profile);
       const shots: StageShot[] = [];
 
       // First viewport/theme opens in the live persistent session (respecting fullPage!) so Interact mode stays warm immediately.
       const firstVp = viewportSpecs[0]!;
       const firstTheme = themes[0]!;
-      const session = this.sessionFor(workspaceId, profile);
+      const session = this.sessionFor(scope, profile);
       const liveFirst = await session.openUrl(url, firstVp, firstTheme, {
         fullPage: req.fullPage,
         durable: true,
@@ -972,7 +1137,7 @@ export class StageController {
         }
       }
 
-      const next = this.readPersisted(workspaceId, storage);
+      const next = this.readPersisted(scope);
       next.url = url;
       next.selectedViewports = viewportSpecs.map((v) => v.id);
       next.themeMode = themeMode;
@@ -984,32 +1149,32 @@ export class StageController {
         }
         next.diffs = [];
       } else {
-        next.diffs = this.computeDiffs(workspaceId, shots, next.baselines);
+        next.diffs = this.computeDiffs(scope.workspaceId, shots, next.baselines);
       }
-      this.writePersisted(workspaceId, storage, next);
+      this.writePersisted(scope, next);
       return { shots, diffs: next.diffs.map(hydrateDiff) };
     } catch (error) {
-      this.lastErrors.set(workspaceId, error instanceof Error ? error.message : String(error));
+      this.lastErrors.set(keyOf(scope), error instanceof Error ? error.message : String(error));
       throw error;
     } finally {
-      this.capturingWorkspaces.delete(workspaceId);
+      this.capturing.delete(keyOf(scope));
     }
   }
 
-  async compare(workspaceId: string, storage: CanvasPluginStorage, req: CompareRequest = {}): Promise<{ shots: StageShot[]; diffs: ShotDiff[]; baselineUrl: string }> {
-    const state = this.readPersisted(workspaceId, storage);
+  async compare(scope: StageScope, req: CompareRequest = {}): Promise<{ shots: StageShot[]; diffs: ShotDiff[]; baselineUrl: string }> {
+    const state = this.readPersisted(scope);
     const profile = sanitizeProfileName(req.profile ?? state.activeProfile);
     const url = normalizeUrl(req.url ?? state.url);
     const viewportSpecs = (req.viewports && req.viewports.length > 0 ? req.viewports : state.selectedViewports).map(parseViewport);
     const themeMode = req.themeMode ?? state.themeMode;
     const themes = themesOf(themeMode);
 
-    this.capturingWorkspaces.add(workspaceId);
-    this.lastErrors.set(workspaceId, null);
+    this.capturing.add(keyOf(scope));
+    this.lastErrors.set(keyOf(scope), null);
 
     try {
-      const cacheDir = this.cacheDirFor(workspaceId);
-      const pool = this.poolFor(workspaceId, profile);
+      const cacheDir = this.cacheDirFor(scope.workspaceId);
+      const pool = this.poolFor(scope.workspaceId, profile);
       const baselines: Record<string, StageShot> = { ...state.baselines };
       let baselineUrl = url;
 
@@ -1048,31 +1213,31 @@ export class StageController {
         }
       }
 
-      const diffs = this.computeDiffs(workspaceId, shots, baselines);
+      const diffs = this.computeDiffs(scope.workspaceId, shots, baselines);
       if (diffs.length === 0) {
         throw new Error(
           `No saved baseline found for ${url}. Call stage_snap with saveAsBaseline: true first, pass baselineUrl, or click "Set baseline" in the Stage tab.`,
         );
       }
 
-      const next = this.readPersisted(workspaceId, storage);
+      const next = this.readPersisted(scope);
       next.url = url;
       next.shots = shots;
       next.diffs = diffs;
-      this.writePersisted(workspaceId, storage, next);
+      this.writePersisted(scope, next);
       return { shots, diffs: diffs.map(hydrateDiff), baselineUrl };
     } catch (error) {
-      this.lastErrors.set(workspaceId, error instanceof Error ? error.message : String(error));
+      this.lastErrors.set(keyOf(scope), error instanceof Error ? error.message : String(error));
       throw error;
     } finally {
-      this.capturingWorkspaces.delete(workspaceId);
+      this.capturing.delete(keyOf(scope));
     }
   }
 
-  async evalInWorkspace(workspaceId: string, storage: CanvasPluginStorage, req: EvalRequest): Promise<{ value: unknown; url: string }> {
-    const state = this.readPersisted(workspaceId, storage);
+  async evalInWorkspace(scope: StageScope, req: EvalRequest): Promise<{ value: unknown; url: string }> {
+    const state = this.readPersisted(scope);
     const profile = sanitizeProfileName(req.profile ?? state.activeProfile);
-    const session = this.sessions.get(this.poolKey(workspaceId, profile));
+    const session = this.sessions.get(this.sessionKey(scope, profile));
     if ((req.useLiveSession !== false || !req.url) && session?.isOpen && (!req.url || req.useLiveSession)) {
       return session.evaluateExpression(req.expression);
     }
@@ -1088,19 +1253,18 @@ export class StageController {
       theme,
       emulation: state.emulation,
       persistent: true,
-      pool: this.poolFor(workspaceId, profile),
+      pool: this.poolFor(scope.workspaceId, profile),
     });
     return { value, url };
   }
 
   async ariaTreeInWorkspace(
-    workspaceId: string,
-    storage: CanvasPluginStorage,
+    scope: StageScope,
     req: AriaTreeRequest = {},
   ): Promise<{ url: string; title: string; nodes: AriaTreeNode[] }> {
-    const state = this.readPersisted(workspaceId, storage);
+    const state = this.readPersisted(scope);
     const profile = sanitizeProfileName(req.profile ?? state.activeProfile);
-    const session = this.sessions.get(this.poolKey(workspaceId, profile));
+    const session = this.sessions.get(this.sessionKey(scope, profile));
     if ((req.useLiveSession !== false || !req.url) && session?.isOpen && (!req.url || req.useLiveSession)) {
       return session.getAriaTree({
         rootSelector: req.rootSelector,
@@ -1122,17 +1286,16 @@ export class StageController {
       maxNodes: req.maxNodes,
       emulation: state.emulation,
       persistent: true,
-      pool: this.poolFor(workspaceId, profile),
+      pool: this.poolFor(scope.workspaceId, profile),
     });
   }
 
   async queryLogs(
-    workspaceId: string,
-    storage: CanvasPluginStorage,
+    scope: StageScope,
     query: LogsQuery = {},
   ): Promise<{ url: string; consoleLogs: ConsoleEntry[]; networkEntries: NetworkEntry[] }> {
-    const state = this.readPersisted(workspaceId, storage);
-    const session = this.activeSessionFor(workspaceId, storage);
+    const state = this.readPersisted(scope);
+    const session = this.activeSessionFor(scope);
     const liveShot = state.shots[0];
     const url = session?.info?.url || liveShot?.url || state.url || "";
 
@@ -1175,13 +1338,13 @@ export class StageController {
     };
   }
 
-  async getNetworkResponseBody(workspaceId: string, storage: CanvasPluginStorage, requestId: string): Promise<string | undefined> {
-    const session = this.activeSessionFor(workspaceId, storage);
+  async getNetworkResponseBody(scope: StageScope, requestId: string): Promise<string | undefined> {
+    const session = this.activeSessionFor(scope);
     if (session?.isOpen) {
       const liveBody = await session.getResponseBody(requestId);
       if (liveBody !== undefined) return liveBody;
     }
-    const state = this.readPersisted(workspaceId, storage);
+    const state = this.readPersisted(scope);
     for (const shot of state.shots) {
       const found = shot.networkEntries?.find((n) => n.id === requestId);
       if (found?.responseBody !== undefined) return found.responseBody;
@@ -1189,28 +1352,27 @@ export class StageController {
     return undefined;
   }
 
-  async getStorage(workspaceId: string, storage: CanvasPluginStorage): Promise<StorageSnapshot | null> {
-    const session = this.activeSessionFor(workspaceId, storage);
+  async getStorage(scope: StageScope): Promise<StorageSnapshot | null> {
+    const session = this.activeSessionFor(scope);
     if (!session?.isOpen) return null;
     return session.getStorageSnapshot();
   }
 
-  clearDiagnostics(workspaceId: string, storage: CanvasPluginStorage) {
-    const session = this.activeSessionFor(workspaceId, storage);
+  clearDiagnostics(scope: StageScope) {
+    const session = this.activeSessionFor(scope);
     session?.clearDiagnostics();
   }
 
   async runFlow(
-    workspaceId: string,
+    scope: StageScope,
     workspaceFolder: string | undefined,
-    storage: CanvasPluginStorage,
     flowId: string,
     options: { saveAsBaseline?: boolean } = {},
   ): Promise<StageSuiteResult> {
-    const { flows } = this.listFlows(workspaceId, workspaceFolder, storage);
+    const { flows } = this.listFlows(scope, workspaceFolder);
     const flow = flows.find((f) => f.id === flowId || f.name === flowId);
     if (!flow) throw new Error(`Flow "${flowId}" not found.`);
-    const [result] = await this.runSuite(workspaceId, workspaceFolder, storage, {
+    const [result] = await this.runSuite(scope, workspaceFolder, {
       flowIds: [flow.id],
       saveAsBaseline: options.saveAsBaseline,
     });
@@ -1218,13 +1380,12 @@ export class StageController {
   }
 
   async runSuite(
-    workspaceId: string,
+    scope: StageScope,
     workspaceFolder: string | undefined,
-    storage: CanvasPluginStorage,
     options: { flowIds?: string[]; saveAsBaseline?: boolean } = {},
   ): Promise<StageSuiteResult[]> {
     const cfg = loadStageSuiteConfig(workspaceFolder);
-    const state = this.readPersisted(workspaceId, storage);
+    const state = this.readPersisted(scope);
     const allFlows = [...(cfg?.flows ?? []), ...state.flows.map((f) => ({ ...f, source: "saved" as const }))];
     const selected =
       options.flowIds && options.flowIds.length > 0
@@ -1249,7 +1410,7 @@ export class StageController {
 
       try {
         if (flow.steps.length === 0) {
-          const cap = await this.capture(workspaceId, storage, {
+          const cap = await this.capture(scope, {
             url: targetUrl,
             viewports,
             themeMode,
@@ -1261,9 +1422,7 @@ export class StageController {
         } else {
           for (const vp of viewports) {
             for (const theme of themes) {
-              const res = await this.runLiveAction(
-                workspaceId,
-                storage,
+              const res = await this.runLiveAction(scope,
                 async (session, st) =>
                   session.runSteps({
                     url: targetUrl,
@@ -1301,10 +1460,10 @@ export class StageController {
     return results;
   }
 
-  setBaselineFromCurrent(workspaceId: string, storage: CanvasPluginStorage): number {
-    const state = this.readPersisted(workspaceId, storage);
+  setBaselineFromCurrent(scope: StageScope): number {
+    const state = this.readPersisted(scope);
     if (state.shots.length === 0) throw new Error("Snap a URL first before setting a baseline.");
-    const cacheDir = this.cacheDirFor(workspaceId);
+    const cacheDir = this.cacheDirFor(scope.workspaceId);
     for (const shot of state.shots) {
       let persistedShot = shot;
       // Copy live-current-*.png into a durable baseline PNG so future live clicks never overwrite the baseline!
@@ -1316,18 +1475,18 @@ export class StageController {
       keepBaseline(state.baselines, baselineKey(persistedShot.url, persistedShot.viewport.id, persistedShot.theme), persistedShot);
     }
     state.diffs = [];
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
     return state.shots.length;
   }
 
-  clearBaselines(workspaceId: string, storage: CanvasPluginStorage) {
-    const state = this.readPersisted(workspaceId, storage);
+  clearBaselines(scope: StageScope) {
+    const state = this.readPersisted(scope);
     state.baselines = {};
     state.diffs = [];
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
   }
 
-  async inspectStandalone(workspaceId: string, req: InspectRequest, storage?: CanvasPluginStorage) {
+  async inspectStandalone(scope: StageScope, req: InspectRequest) {
     const target = req.selector
       ? ({ kind: "selector", selector: req.selector } as const)
       : req.box
@@ -1338,9 +1497,9 @@ export class StageController {
               throw new Error("Provide a CSS selector, point { x, y }, or box { x, y, width, height } to inspect.");
             })();
 
-    const state = storage ? this.readPersisted(workspaceId, storage) : emptyState();
+    const state = this.readPersisted(scope);
     const profile = sanitizeProfileName(req.profile ?? state.activeProfile);
-    const session = this.sessions.get(this.poolKey(workspaceId, profile));
+    const session = this.sessions.get(this.sessionKey(scope, profile));
     if ((req.useLiveSession || !req.url) && session?.isOpen) {
       return session.inspectLive(target);
     }
@@ -1354,31 +1513,30 @@ export class StageController {
       viewport,
       theme,
       target,
-      cacheDir: this.cacheDirFor(workspaceId),
+      cacheDir: this.cacheDirFor(scope.workspaceId),
       persistent: true,
       emulation: state.emulation,
-      pool: this.poolFor(workspaceId, profile),
+      pool: this.poolFor(scope.workspaceId, profile),
     });
   }
 
   async createPinForShot(
-    workspaceId: string,
+    scope: StageScope,
     shot: StageShot,
     existingPins: StagePin[],
     target: { mode: "point"; x: number; y: number } | { mode: "box"; box: Rect },
     note = "",
-    storage?: CanvasPluginStorage,
   ): Promise<StagePin> {
     const existingPngBytes = existsSync(shot.imagePath) ? new Uint8Array(readFileSync(shot.imagePath)) : undefined;
     const inspectTarget = target.mode === "point" ? ({ kind: "point", x: target.x, y: target.y } as const) : ({ kind: "box", box: target.box } as const);
 
-    const state = storage ? this.readPersisted(workspaceId, storage) : emptyState();
+    const state = this.readPersisted(scope);
     const profile = state.activeProfile;
-    const session = this.sessions.get(this.poolKey(workspaceId, profile));
+    const session = this.sessions.get(this.sessionKey(scope, profile));
     const liveMatches =
       session?.isOpen &&
       session.info &&
-      [session.info.url, maskUrl(session.info.url)].includes(shot.url) &&
+      session.info.url === shot.url &&
       session.info.viewport.id === shot.viewport.id &&
       session.info.theme === shot.theme;
 
@@ -1389,11 +1547,11 @@ export class StageController {
           viewport: shot.viewport,
           theme: shot.theme,
           target: inspectTarget,
-          cacheDir: this.cacheDirFor(workspaceId),
+          cacheDir: this.cacheDirFor(scope.workspaceId),
           existingPngBytes,
           persistent: true,
           emulation: state.emulation,
-          pool: this.poolFor(workspaceId, profile),
+          pool: this.poolFor(scope.workspaceId, profile),
         });
 
     const nextIndex = existingPins.reduce((max, p) => Math.max(max, p.index), 0) + 1;
@@ -1416,157 +1574,147 @@ export class StageController {
   }
 
   async pinInWorkspace(
-    workspaceId: string,
-    storage: CanvasPluginStorage,
+    scope: StageScope,
     shotId: string,
     target: { mode: "point"; x: number; y: number } | { mode: "box"; box: Rect },
     note = "",
   ): Promise<StagePin> {
-    const state = this.readPersisted(workspaceId, storage);
+    const state = this.readPersisted(scope);
     const shot = state.shots.find((s) => s.id === shotId);
     if (!shot) throw new Error("Shot not found; snap the page again first.");
-    const pin = await this.createPinForShot(workspaceId, shot, state.pins, target, note, storage);
-    const next = this.readPersisted(workspaceId, storage);
-    next.pins = [...next.pins, pin];
-    this.writePersisted(workspaceId, storage, next);
+    const pin = await this.createPinForShot(scope, shot, state.pins, target, note);
+    const next = this.readPersisted(scope);
+    this.writePersisted(scope, { ...next, pins: [...next.pins, pin] });
     return pin;
   }
 
-  updatePinNote(workspaceId: string, storage: CanvasPluginStorage, pinId: string, note: string) {
-    const state = this.readPersisted(workspaceId, storage);
+  updatePinNote(scope: StageScope, pinId: string, note: string) {
+    const state = this.readPersisted(scope);
     state.pins = state.pins.map((p) => (p.id === pinId ? { ...p, note } : p));
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
   }
 
-  removePin(workspaceId: string, storage: CanvasPluginStorage, pinId: string) {
-    const state = this.readPersisted(workspaceId, storage);
+  removePin(scope: StageScope, pinId: string) {
+    const state = this.readPersisted(scope);
     state.pins = state.pins.filter((p) => p.id !== pinId).map((p, idx) => ({ ...p, index: idx + 1 }));
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
   }
 
-  clearPins(workspaceId: string, storage: CanvasPluginStorage) {
-    const state = this.readPersisted(workspaceId, storage);
+  clearPins(scope: StageScope) {
+    const state = this.readPersisted(scope);
     state.pins = [];
-    this.writePersisted(workspaceId, storage, state);
+    this.writePersisted(scope, state);
   }
 
-  formatWorkspacePins(workspaceId: string, storage: CanvasPluginStorage, pinIds?: string[], extraNote?: string): string {
-    const state = this.readPersisted(workspaceId, storage);
+  formatWorkspacePins(scope: StageScope, pinIds?: string[], extraNote?: string): string {
+    const state = this.readPersisted(scope);
     const selected = pinIds && pinIds.length > 0 ? state.pins.filter((p) => pinIds.includes(p.id)) : state.pins;
     return formatPinsPrompt(selected, extraNote);
   }
 
-  /** Handles Mirador turn start/end activity when Watch turns is enabled — preserves live SPA state when active. */
-  async handleTurnActivity(
-    kind: "turn-started" | "turn-ended",
-    conversationId: string,
-    ended: string | undefined,
-    workspaceIds: string[],
-    getWorkspaceStorage: (workspaceId: string) => { storage: CanvasPluginStorage; changed: () => void } | null,
-  ): Promise<void> {
-    if (kind === "turn-ended" && ended !== "finished") return;
-    const linked = this.conversationWorkspaces.get(conversationId);
-    const targets = linked ? [linked] : workspaceIds;
+  /** Captures the conversation's own page as its turn starts and diffs it once the turn finished, when Watch turns is on and it has a page. */
+  async handleTurnActivity(kind: "turn-started" | "turn-ended", scope: StageScope, ended: string | undefined, changed: () => void): Promise<void> {
+    const key = keyOf(scope);
+    if (kind === "turn-ended" && ended !== "finished") {
+      if (!this.turnLocks.has(key) && !this.turnBaselines.has(key)) return;
+      const clear = (this.turnLocks.get(key) ?? Promise.resolve()).then(() => {
+        this.turnBaselines.delete(key);
+      });
+      this.turnLocks.set(key, clear);
+      await clear;
+      if (this.turnLocks.get(key) === clear) this.turnLocks.delete(key);
+      return;
+    }
+    const run = (this.turnLocks.get(key) ?? Promise.resolve())
+      .then(async () => {
+        const fresh = this.readPersisted(scope);
+        if (!fresh.watchTurns || !fresh.url) return;
+        const liveSession = this.sessions.get(this.sessionKey(scope, fresh.activeProfile));
 
-    await Promise.all(
-      targets.map(async (workspaceId) => {
-        const handle = getWorkspaceStorage(workspaceId);
-        if (!handle) return;
-        const state = this.readPersisted(workspaceId, handle.storage);
-        if (!state.watchTurns || !state.url) return;
+        // If the user has a live SPA session open, capture/diff THAT exact live page (keeping modals, auth, route)!
+        if (liveSession?.isOpen) {
+          if (kind === "turn-started") {
+            const snap = await liveSession.snapshotCurrent({ durable: true });
+            this.turnBaselines.set(key, {
+              [baselineKey(snap.shot.url, snap.shot.viewport.id, snap.shot.theme)]: snap.shot,
+            });
+            return;
+          }
+          const beforeMap = this.turnBaselines.get(key) ?? fresh.baselines;
+          const afterSnap = await liveSession.snapshotCurrent({ durable: true });
+          const diffs = this.computeDiffs(scope.workspaceId, [afterSnap.shot], beforeMap);
+          this.turnBaselines.delete(key);
+          const updated = this.readPersisted(scope);
+          const others = updated.shots.filter(
+            (s) => !(s.viewport.id === afterSnap.shot.viewport.id && s.theme === afterSnap.shot.theme),
+          );
+          updated.shots = [afterSnap.shot, ...others];
+          updated.diffs = diffs;
+          updated.lastTurnAutoDiffAt = Date.now();
+          this.writePersisted(scope, updated);
+          changed();
+          return;
+        }
 
-        const prevLock = this.turnLocks.get(workspaceId) ?? Promise.resolve();
-        const run = prevLock
-          .catch(() => {})
-          .then(async () => {
-            const fresh = this.readPersisted(workspaceId, handle.storage);
-            if (!fresh.watchTurns || !fresh.url) return;
-            const liveSession = this.sessions.get(this.poolKey(workspaceId, fresh.activeProfile));
+        const url = normalizeUrl(fresh.url);
+        const viewports = fresh.selectedViewports.map(parseViewport);
+        const themes = themesOf(fresh.themeMode);
+        const cacheDir = this.cacheDirFor(scope.workspaceId);
+        const pool = this.poolFor(scope.workspaceId, fresh.activeProfile);
 
-            // If the user has a live SPA session open, capture/diff THAT exact live page (keeping modals, auth, route)!
-            if (liveSession?.isOpen) {
-              if (kind === "turn-started") {
-                const snap = await liveSession.snapshotCurrent({ durable: true });
-                this.turnBaselines.set(workspaceId, {
-                  [baselineKey(snap.shot.url, snap.shot.viewport.id, snap.shot.theme)]: snap.shot,
-                });
-                return;
-              }
-              const beforeMap = this.turnBaselines.get(workspaceId) ?? fresh.baselines;
-              const afterSnap = await liveSession.snapshotCurrent({ durable: true });
-              const diffs = this.computeDiffs(workspaceId, [afterSnap.shot], beforeMap);
-              const updated = this.readPersisted(workspaceId, handle.storage);
-              const others = updated.shots.filter(
-                (s) => !(s.viewport.id === afterSnap.shot.viewport.id && s.theme === afterSnap.shot.theme),
-              );
-              updated.shots = [afterSnap.shot, ...others];
-              updated.diffs = diffs;
-              updated.lastTurnAutoDiffAt = Date.now();
-              this.writePersisted(workspaceId, handle.storage, updated);
-              handle.changed();
-              return;
+        if (kind === "turn-started") {
+          const map: Record<string, StageShot> = {};
+          for (const viewport of viewports) {
+            for (const theme of themes) {
+              const shot = await this.browser.captureShot({
+                url,
+                viewport,
+                theme,
+                cacheDir,
+                persistent: true,
+                emulation: fresh.emulation,
+                pool,
+              });
+              map[baselineKey(url, viewport.id, theme)] = shot;
             }
+          }
+          this.turnBaselines.set(key, map);
+          return;
+        }
 
-            const url = normalizeUrl(fresh.url);
-            const viewports = fresh.selectedViewports.map(parseViewport);
-            const themes = themesOf(fresh.themeMode);
-            const cacheDir = this.cacheDirFor(workspaceId);
-            const pool = this.poolFor(workspaceId, fresh.activeProfile);
-
-            if (kind === "turn-started") {
-              const map: Record<string, StageShot> = {};
-              for (const viewport of viewports) {
-                for (const theme of themes) {
-                  const shot = await this.browser.captureShot({
-                    url,
-                    viewport,
-                    theme,
-                    cacheDir,
-                    persistent: true,
-                    emulation: fresh.emulation,
-                    pool,
-                  });
-                  map[baselineKey(url, viewport.id, theme)] = shot;
-                }
-              }
-              this.turnBaselines.set(workspaceId, map);
-              return;
-            }
-
-            const beforeMap = this.turnBaselines.get(workspaceId) ?? fresh.baselines;
-            const afterShots: StageShot[] = [];
-            for (const viewport of viewports) {
-              for (const theme of themes) {
-                afterShots.push(
-                  await this.browser.captureShot({
-                    url,
-                    viewport,
-                    theme,
-                    cacheDir,
-                    persistent: true,
-                    emulation: fresh.emulation,
-                    pool,
-                  }),
-                );
-              }
-            }
-            const diffs = this.computeDiffs(workspaceId, afterShots, beforeMap);
-            const updated = this.readPersisted(workspaceId, handle.storage);
-            updated.shots = afterShots;
-            updated.diffs = diffs;
-            updated.lastTurnAutoDiffAt = Date.now();
-            this.writePersisted(workspaceId, handle.storage, updated);
-            handle.changed();
-          })
-          .catch((error) => {
-            this.lastErrors.set(workspaceId, error instanceof Error ? error.message : String(error));
-            handle.changed();
-          });
-
-        this.turnLocks.set(workspaceId, run);
-        await run;
-      }),
-    );
+        const beforeMap = this.turnBaselines.get(key) ?? fresh.baselines;
+        const afterShots: StageShot[] = [];
+        for (const viewport of viewports) {
+          for (const theme of themes) {
+            afterShots.push(
+              await this.browser.captureShot({
+                url,
+                viewport,
+                theme,
+                cacheDir,
+                persistent: true,
+                emulation: fresh.emulation,
+                pool,
+              }),
+            );
+          }
+        }
+        const diffs = this.computeDiffs(scope.workspaceId, afterShots, beforeMap);
+        this.turnBaselines.delete(key);
+        const updated = this.readPersisted(scope);
+        updated.shots = afterShots;
+        updated.diffs = diffs;
+        updated.lastTurnAutoDiffAt = Date.now();
+        this.writePersisted(scope, updated);
+        changed();
+      })
+      .catch((error) => {
+        this.lastErrors.set(key, error instanceof Error ? error.message : String(error));
+        changed();
+      });
+    this.turnLocks.set(key, run);
+    await run;
+    if (this.turnLocks.get(key) === run) this.turnLocks.delete(key);
   }
 
   private computeDiffs(workspaceId: string, afterShots: StageShot[], baselines: Record<string, StageShot>, flowId?: string): ShotDiff[] {
@@ -1627,23 +1775,15 @@ export class StageController {
     return diffs;
   }
 
-  private pruneCache(workspaceId: string, state: PersistedWorkspaceState) {
+  private pruneCache({ workspaceId, storage }: StageScope) {
     const dir = this.cacheDirFor(workspaceId);
-    const keep = new Set<string>();
-    for (const shot of state.shots) keep.add(basename(shot.imagePath));
-    for (const shot of Object.values(state.baselines)) keep.add(basename(shot.imagePath));
-    for (const diff of state.diffs) {
-      keep.add(basename(diff.beforeImagePath));
-      keep.add(basename(diff.afterImagePath));
-      keep.add(basename(diff.diffImagePath));
-    }
-    for (const pin of state.pins) {
-      if (pin.cropPath) keep.add(basename(pin.cropPath));
-    }
-    const turnBase = this.turnBaselines.get(workspaceId);
-    if (turnBase) {
-      for (const shot of Object.values(turnBase)) keep.add(basename(shot.imagePath));
-    }
+    const workspace = readState(storage.get(WORKSPACE_STATE_KEY));
+    const turnShots = [...this.turnBaselines].filter(([key]) => key.startsWith(`${workspaceId}::`)).flatMap(([, shots]) => Object.values(shots));
+    const keep = new Set([
+      ...imagesShownIn(workspace),
+      ...keptConversations(storage).flatMap(({ images }) => images),
+      ...[...Object.values(workspace.baselines), ...turnShots].map(({ imagePath }) => basename(imagePath)),
+    ]);
 
     try {
       const files = readdirSync(dir)

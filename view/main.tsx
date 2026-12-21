@@ -36,6 +36,14 @@ interface LiveFrameReply {
   live?: StageTabState["live"];
 }
 
+/** Mirador keeps the tabs of conversations left a while ago in hidden frames, which still call themselves visible and keep their size. */
+let frameIsShown = true;
+new IntersectionObserver((entries) => {
+  frameIsShown = entries.at(-1)!.isIntersecting;
+}).observe(document.documentElement);
+
+const isOnScreen = () => document.visibilityState === "visible" && frameIsShown;
+
 function WorkspaceTabApp() {
   const [state, setState] = useState<StageTabState | null>(null);
   const [urlInput, setUrlInput] = useState("");
@@ -97,7 +105,7 @@ function WorkspaceTabApp() {
 
     const tick = async () => {
       if (cancelled) return;
-      if (document.visibilityState !== "visible") {
+      if (!isOnScreen()) {
         timer = setTimeout(() => void tick(), 900);
         return;
       }

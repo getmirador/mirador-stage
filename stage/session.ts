@@ -78,7 +78,7 @@ export interface LiveFramePollResult {
 const bringToFront = (page: ManagedPage): Promise<unknown> => page.send("Page.bringToFront").catch(() => {});
 
 /**
- * Stateful, persistent CDP browser session for one workspace + auth profile:
+ * Stateful, persistent CDP browser session for one conversation + auth profile, in the Chrome its workspace shares:
  * keeps cookies, localStorage, open modals, scroll position, navigation history,
  * multi-tab popups, full DevTools logs, emulation/mocking rules, and live screencast frames.
  */
@@ -99,6 +99,8 @@ export class LivePageSession {
   private lastPngBytes: Uint8Array | null = null;
   private lastLiveInfo: LiveSessionInfo | null = null;
   private knownTabs = new Map<string, { url: string; title: string }>();
+  /** Every page this session opened, and those they opened, closed ones too: a page still names its closed opener. */
+  private readonly ownTargets = new Set<string>();
 
   // Screencast streaming state (memory-only, zero disk churn)
   private streaming = false;
@@ -164,14 +166,25 @@ export class LivePageSession {
     this.detachPageListeners();
     for (const off of this.offTargetEvents) off();
     this.offTargetEvents = [];
-    this.knownTabs.clear();
 
-    const page = this.page;
-    this.page = null;
     this.lastPngBytes = null;
     this.latestFrameDataUrl = null;
     if (this.lastLiveInfo) this.lastLiveInfo = { ...this.lastLiveInfo, active: false, streaming: false };
-    if (page) await page.close().catch(() => {});
+    await this.closeOwnTabs();
+  }
+
+  /** The Chrome stays open for the workspace's other conversations, so what this session leaves behind would stay in it. */
+  private async closeOwnTabs(): Promise<void> {
+    const page = this.page;
+    const others = [...this.knownTabs.keys()].filter((targetId) => targetId !== page?.targetId);
+    this.page = null;
+    this.knownTabs.clear();
+    this.ownTargets.clear();
+    if (page) {
+      await page.close().catch(() => {});
+      await this.pool.closeTarget(page.targetId);
+    }
+    await Promise.all(others.map((targetId) => this.pool.closeTarget(targetId)));
   }
 
   async clearSession(): Promise<void> {
@@ -191,12 +204,10 @@ export class LivePageSession {
         // Chrome often never answers this on a persistent on-disk profile, which the live session always uses.
         await page.send("Network.clearBrowserCache", {}, CACHE_CLEAR_TIMEOUT_MS).catch(() => {});
         this.detachPageListeners();
-        this.page = null;
-        await page.close().catch(() => {});
       }
       for (const off of this.offTargetEvents) off();
       this.offTargetEvents = [];
-      this.knownTabs.clear();
+      await this.closeOwnTabs();
       this.lastPngBytes = null;
       this.latestFrameDataUrl = null;
       this.lastLiveInfo = null;
@@ -419,6 +430,7 @@ export class LivePageSession {
       await this.refreshKnownTabs();
       const targetToClose = targetId ?? this.page?.targetId;
       if (!targetToClose) return null;
+      if (!this.knownTabs.has(targetToClose)) throw new Error("No matching tab found.");
 
       const remaining = this.buildTabsList().filter((t) => t.targetId !== targetToClose);
       const closingActive = this.page?.targetId === targetToClose;
@@ -434,6 +446,9 @@ export class LivePageSession {
       this.knownTabs.delete(targetToClose);
 
       if (remaining.length === 0) {
+        for (const off of this.offTargetEvents) off();
+        this.offTargetEvents = [];
+        this.ownTargets.clear();
         this.lastLiveInfo = null;
         return null;
       }
@@ -1028,6 +1043,7 @@ export class LivePageSession {
           case "closeTab": {
             await this.refreshKnownTabs();
             const closingId = step.targetId ?? page.targetId;
+            if (!this.knownTabs.has(closingId)) throw new Error("No matching browser tab found.");
             const remaining = this.buildTabsList().filter((t) => t.targetId !== closingId);
             if (closingId === page.targetId) {
               const prev = this.page;
@@ -1126,6 +1142,7 @@ export class LivePageSession {
       }),
     ];
     this.page = page;
+    this.ownTargets.add(page.targetId);
     this.knownTabs.set(page.targetId, { url: this.url || "about:blank", title: "" });
     await this.ensureTargetDiscovery();
   }
@@ -1135,15 +1152,14 @@ export class LivePageSession {
     for (const off of this.offTargetEvents) off();
     this.offTargetEvents = [];
     const recordTarget = (info: TargetInfo | undefined) => {
-      if (!info || info.type !== "page") return;
-      if (info.url === "about:blank" && info.targetId !== this.page?.targetId && !info.openerId) return;
+      if (!info || info.type !== "page" || !this.isOwn(info)) return;
       this.knownTabs.set(info.targetId, { url: info.url || "", title: info.title || "" });
     };
     this.offTargetEvents.push(
       this.pool.onBrowserEvent("Target.targetCreated", (p) => {
         const created = p.targetInfo as TargetInfo | undefined;
         recordTarget(created);
-        if (this.page && created?.openerId === this.page.targetId) void bringToFront(this.page);
+        if (this.page && created?.type === "page" && created.openerId === this.page.targetId) void bringToFront(this.page);
       }),
       this.pool.onBrowserEvent("Target.targetInfoChanged", (p) => recordTarget(p.targetInfo as TargetInfo | undefined)),
       this.pool.onBrowserEvent("Target.targetDestroyed", (p) => {
@@ -1153,11 +1169,17 @@ export class LivePageSession {
     await this.refreshKnownTabs();
   }
 
+  /** The workspace's conversations share one Chrome, so a page is this session's only when it, or a page of its, opened it. */
+  private isOwn({ targetId, openerId }: TargetInfo): boolean {
+    if (openerId && this.ownTargets.has(openerId)) this.ownTargets.add(targetId);
+    return this.ownTargets.has(targetId);
+  }
+
   private async refreshKnownTabs(): Promise<void> {
     const targets = await this.pool.listPageTargets();
     const aliveIds = new Set<string>();
     for (const t of targets) {
-      if (t.url === "about:blank" && t.targetId !== this.page?.targetId && !t.openerId) continue;
+      if (!this.isOwn(t)) continue;
       aliveIds.add(t.targetId);
       this.knownTabs.set(t.targetId, { url: t.url || "", title: t.title || "" });
     }

@@ -6,6 +6,7 @@ import type { CanvasPluginStorage } from "../mirador/api.ts";
 import { discoverBrowser } from "../stage/cdp.ts";
 import { StageController } from "../stage/controller.ts";
 import type { ActStep } from "../stage/model.ts";
+import { scopeIn } from "./stage-scope.ts";
 import { pointStageCacheAt } from "./stage-cache-env.ts";
 
 function memoryStorage(): CanvasPluginStorage {
@@ -114,21 +115,21 @@ describe.skipIf(!browserInfo.available)("Stage browser passes agent-detection ch
     async () => {
       const storage = memoryStorage();
       const ws = "ws-agent-detection";
-      await controller.liveOpen(ws, storage, `${baseUrl}/`, "desktop", "light");
+      await controller.liveOpen(scopeIn(ws, storage), `${baseUrl}/`, "desktop", "light");
 
-      const webdriver = await controller.evalInWorkspace(ws, storage, { expression: "navigator.webdriver" });
+      const webdriver = await controller.evalInWorkspace(scopeIn(ws, storage), { expression: "navigator.webdriver" });
       expect(webdriver.value).toBe(false);
 
-      const liveUserAgent = await controller.evalInWorkspace(ws, storage, { expression: "navigator.userAgent" });
+      const liveUserAgent = await controller.evalInWorkspace(scopeIn(ws, storage), { expression: "navigator.userAgent" });
       expect(String(liveUserAgent.value)).not.toContain("HeadlessChrome");
       expect(String(liveUserAgent.value)).toContain("Chrome/");
 
-      const clientHintBrands = await controller.evalInWorkspace(ws, storage, {
+      const clientHintBrands = await controller.evalInWorkspace(scopeIn(ws, storage), {
         expression: "navigator.userAgentData?.brands?.length ?? -1",
       });
       expect(Number(clientHintBrands.value)).toBeGreaterThan(0);
 
-      const captureUserAgent = await controller.evalInWorkspace(ws, storage, {
+      const captureUserAgent = await controller.evalInWorkspace(scopeIn(ws, storage), {
         url: `${baseUrl}/`,
         useLiveSession: false,
         expression: "navigator.userAgent",
@@ -140,9 +141,9 @@ describe.skipIf(!browserInfo.available)("Stage browser passes agent-detection ch
         { action: "click", selector: "#btn" },
         { action: "wait", ms: 320 },
       ]).flat();
-      await controller.act(ws, storage, { steps });
+      await controller.act(scopeIn(ws, storage), { steps });
 
-      const result = await controller.evalInWorkspace(ws, storage, { expression: "window.__agentDetection()" });
+      const result = await controller.evalInWorkspace(scopeIn(ws, storage), { expression: "window.__agentDetection()" });
       const detection = result.value as {
         verdict: string;
         score: number;

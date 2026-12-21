@@ -13,6 +13,7 @@ import {
   outcomeOfDiff,
   outcomeOfSnap,
   StageController,
+  type StageScope,
   summarizeDiffsForAgent,
   summarizeShotsForAgent,
 } from "./stage/controller.ts";
@@ -56,9 +57,12 @@ function notifyWorkspace(workspaceId: string) {
   workspaceHandle(workspaceId)?.changed();
 }
 
-function workspaceStorageOf(workspaceId: string, fallback: CanvasToolContext["storage"]) {
-  return workspaceHandle(workspaceId)?.storage ?? fallback;
+/** The live page and state of the conversation whose agent, or whose canvas item, is at work. */
+function scopeOf({ workspace, conversationId, storage }: Pick<CanvasToolContext, "workspace" | "conversationId" | "storage">): StageScope {
+  return { workspaceId: workspace.id, conversationId, storage: workspaceHandle(workspace.id)?.storage ?? storage };
 }
+
+const tabScopeOf = ({ workspace, conversationId, storage }: WorkspaceTabContext): StageScope => ({ workspaceId: workspace.id, conversationId, storage });
 
 function safeEditorFile(workspaceFolder: string, rawFile: string): string | null {
   const full = isAbsolute(rawFile) ? resolve(rawFile) : resolve(workspaceFolder, rawFile);
@@ -167,7 +171,7 @@ const host: CanvasHost<StageCanvasItemData> = {
     summary:
       "interactive local browser, live screencast, DevTools console/network/eval, ARIA tree, DOM Point-and-Ask, visual diffs, and .stage.json suites; when building, driving, debugging, or verifying web UIs.",
     instructions:
-      "Stage runs an isolated per-workspace headless Chrome session over CDP and publishes live snapshots and before/after diffs on the canvas. Use stage_tree to read the semantic ARIA tree with selectors before clicking, stage_act to drive multi-step flows (click, dblclick, rightclick, drag, fill, select, check, upload, press shortcuts, wait, assert, eval, tabs), stage_eval to inspect live JS/app state, stage_logs to query full console logs and network request/response bodies, stage_emulate for throttling/reduced-motion/API mocking, stage_snap & stage_diff for visual verification, stage_inspect for element CSS/box-model/component hints, and stage_suite to replay .stage.json or saved flows. Call plugin_guide({ plugin: \"stage\" }) for full usage advice.",
+      "Stage runs a headless Chrome over CDP that keeps the workspace's logins, with a live page, tabs, logs and emulation of your conversation's own, and publishes live snapshots and before/after diffs on the canvas. Use stage_tree to read the semantic ARIA tree with selectors before clicking, stage_act to drive multi-step flows (click, dblclick, rightclick, drag, fill, select, check, upload, press shortcuts, wait, assert, eval, tabs), stage_eval to inspect live JS/app state, stage_logs to query full console logs and network request/response bodies, stage_emulate for throttling/reduced-motion/API mocking, stage_snap & stage_diff for visual verification, stage_inspect for element CSS/box-model/component hints, and stage_suite to replay .stage.json or saved flows. Call plugin_guide({ plugin: \"stage\" }) for full usage advice.",
     often:
       "After editing a running web app's UI, run stage_diff, stage_act, stage_logs, or stage_snap to verify interactions, API responses, layout, themes, console errors, and accessibility visually on the canvas.",
   },
@@ -212,9 +216,8 @@ const host: CanvasHost<StageCanvasItemData> = {
       },
       async run(rawInput, context) {
         const input = (rawInput ?? {}) as Record<string, unknown>;
-        controller.linkConversation(context.conversationId, context.workspace.id);
-        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
-        const { shots } = await controller.capture(context.workspace.id, wsStorage, {
+        const scope = scopeOf(context);
+        const { shots } = await controller.capture(scope, {
           url: typeof input.url === "string" && input.url.trim() ? input.url : undefined,
           viewports: asStringArray(input.viewports),
           themeMode: asThemeMode(input.theme),
@@ -226,7 +229,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         notifyWorkspace(context.workspace.id);
 
         const url = shots[0]?.url ?? String(input.url ?? "");
-        const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
+        const itemData = controller.preserveItemMedia(scope, {
           kind: "snap",
           url,
           capturedAt: Date.now(),
@@ -235,7 +238,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         });
         context.publish({
           type: "snap",
-          title: `Snapshot · ${controller.titleLabelOf(context.workspace.id, wsStorage, url)}`,
+          title: `Snapshot · ${controller.titleLabelOf(scope, url)}`,
           data: itemData,
         });
 
@@ -248,7 +251,7 @@ const host: CanvasHost<StageCanvasItemData> = {
 
     stage_act: {
       description:
-        "Drive the workspace's persistent live browser session through one or more steps (click, dblclick, rightclick, drag, hover, fill, type, press chords like Meta+a, select, check, upload, scroll, wait for selector/text/networkIdle, assert, eval, navigate, back/forward/reload, newTab/switchTab/closeTab). Preserves cookies, modals, and SPA state and publishes an interactive snapshot or diff on the canvas.",
+        "Drive this conversation's persistent live browser session through one or more steps (click, dblclick, rightclick, drag, hover, fill, type, press chords like Meta+a, select, check, upload, scroll, wait for selector/text/networkIdle, assert, eval, navigate, back/forward/reload, newTab/switchTab/closeTab). Preserves cookies, modals, and SPA state and publishes an interactive snapshot or diff on the canvas.",
       input: {
         type: "object",
         required: ["steps"],
@@ -329,10 +332,9 @@ const host: CanvasHost<StageCanvasItemData> = {
       },
       async run(rawInput, context) {
         const input = (rawInput ?? {}) as Record<string, unknown>;
-        controller.linkConversation(context.conversationId, context.workspace.id);
-        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
+        const scope = scopeOf(context);
         const steps = parseActSteps(input.steps);
-        const res = await controller.act(context.workspace.id, wsStorage, {
+        const res = await controller.act(scope, {
           url: typeof input.url === "string" && input.url.trim() ? input.url : undefined,
           viewport: typeof input.viewport === "string" ? input.viewport : undefined,
           theme: asThemeScheme(input.theme),
@@ -345,7 +347,7 @@ const host: CanvasHost<StageCanvasItemData> = {
 
         const matchingDiffs = res.diffs.filter((d) => d.shotId === res.shot.id);
         if (input.diffAgainstBaseline === true && matchingDiffs.length > 0) {
-          const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
+          const itemData = controller.preserveItemMedia(scope, {
             kind: "diff",
             url: res.shot.url,
             baselineUrl: matchingDiffs[0]!.baselineUrl,
@@ -356,13 +358,13 @@ const host: CanvasHost<StageCanvasItemData> = {
           });
           context.publish({
             type: "diff",
-            title: `Diff · ${controller.titleLabelOf(context.workspace.id, wsStorage, res.shot.url)}`,
+            title: `Diff · ${controller.titleLabelOf(scope, res.shot.url)}`,
             data: itemData,
           });
           return `Executed ${res.stepLog.length} step(s) on ${res.shot.url} (${res.stepLog.join(" → ")}):\n${summarizeDiffsForAgent(matchingDiffs)}\n${summarizeShotsForAgent([res.shot])}`;
         }
 
-        const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
+        const itemData = controller.preserveItemMedia(scope, {
           kind: "snap",
           url: res.shot.url,
           capturedAt: Date.now(),
@@ -371,7 +373,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         });
         context.publish({
           type: "snap",
-          title: `Snapshot · ${controller.titleLabelOf(context.workspace.id, wsStorage, res.shot.url)}`,
+          title: `Snapshot · ${controller.titleLabelOf(scope, res.shot.url)}`,
           data: itemData,
         });
         return `Executed ${res.stepLog.length} step(s) → now at ${res.shot.url} (${res.stepLog.join(" → ")}):\n${summarizeShotsForAgent([res.shot])}`;
@@ -393,9 +395,8 @@ const host: CanvasHost<StageCanvasItemData> = {
       },
       async run(rawInput, context) {
         const input = (rawInput ?? {}) as Record<string, unknown>;
-        controller.linkConversation(context.conversationId, context.workspace.id);
-        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
-        const { shots, diffs, baselineUrl } = await controller.compare(context.workspace.id, wsStorage, {
+        const scope = scopeOf(context);
+        const { shots, diffs, baselineUrl } = await controller.compare(scope, {
           url: typeof input.url === "string" && input.url.trim() ? input.url : undefined,
           baselineUrl: typeof input.baselineUrl === "string" && input.baselineUrl.trim() ? input.baselineUrl : undefined,
           viewports: asStringArray(input.viewports),
@@ -405,7 +406,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         notifyWorkspace(context.workspace.id);
 
         const url = shots[0]?.url ?? String(input.url ?? "");
-        const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
+        const itemData = controller.preserveItemMedia(scope, {
           kind: "diff",
           url,
           baselineUrl,
@@ -416,7 +417,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         });
         context.publish({
           type: "diff",
-          title: `Diff · ${controller.titleLabelOf(context.workspace.id, wsStorage, url)}`,
+          title: `Diff · ${controller.titleLabelOf(scope, url)}`,
           data: itemData,
         });
 
@@ -444,27 +445,22 @@ const host: CanvasHost<StageCanvasItemData> = {
       },
       async run(rawInput, context) {
         const input = (rawInput ?? {}) as Record<string, unknown>;
-        controller.linkConversation(context.conversationId, context.workspace.id);
-        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
-        const fallbackUrl = controller.readPersisted(context.workspace.id, wsStorage).url;
+        const scope = scopeOf(context);
+        const fallbackUrl = controller.readPersisted(scope).url;
         const explicitUrl = typeof input.url === "string" && input.url.trim() ? input.url : undefined;
 
         const hasPoint = typeof input.x === "number" && typeof input.y === "number";
         const hasBox = hasPoint && typeof input.width === "number" && typeof input.height === "number";
-        const res = await controller.inspectStandalone(
-          context.workspace.id,
-          {
-            url: input.useLiveSession === true ? explicitUrl : explicitUrl ?? (fallbackUrl || undefined),
-            viewport: typeof input.viewport === "string" ? input.viewport : "desktop",
-            theme: asThemeScheme(input.theme) ?? "light",
-            selector: typeof input.selector === "string" && input.selector.trim() ? input.selector : undefined,
-            box: hasBox ? { x: input.x as number, y: input.y as number, width: input.width as number, height: input.height as number } : undefined,
-            point: hasPoint && !hasBox ? { x: input.x as number, y: input.y as number } : undefined,
-            useLiveSession: input.useLiveSession === true,
-            profile: typeof input.profile === "string" ? input.profile : undefined,
-          },
-          wsStorage,
-        );
+        const res = await controller.inspectStandalone(scope, {
+          url: input.useLiveSession === true ? explicitUrl : explicitUrl ?? (fallbackUrl || undefined),
+          viewport: typeof input.viewport === "string" ? input.viewport : "desktop",
+          theme: asThemeScheme(input.theme) ?? "light",
+          selector: typeof input.selector === "string" && input.selector.trim() ? input.selector : undefined,
+          box: hasBox ? { x: input.x as number, y: input.y as number, width: input.width as number, height: input.height as number } : undefined,
+          point: hasPoint && !hasBox ? { x: input.x as number, y: input.y as number } : undefined,
+          useLiveSession: input.useLiveSession === true,
+          profile: typeof input.profile === "string" ? input.profile : undefined,
+        });
 
         const lines: string[] = [];
         if (res.inspection) {
@@ -510,9 +506,8 @@ const host: CanvasHost<StageCanvasItemData> = {
         const input = (rawInput ?? {}) as Record<string, unknown>;
         const expression = typeof input.expression === "string" ? input.expression : "";
         if (!expression.trim()) throw new Error("expression is required.");
-        controller.linkConversation(context.conversationId, context.workspace.id);
-        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
-        const res = await controller.evalInWorkspace(context.workspace.id, wsStorage, {
+        const scope = scopeOf(context);
+        const res = await controller.evalInWorkspace(scope, {
           expression,
           url: typeof input.url === "string" && input.url.trim() ? input.url : undefined,
           viewport: typeof input.viewport === "string" ? input.viewport : undefined,
@@ -543,9 +538,8 @@ const host: CanvasHost<StageCanvasItemData> = {
       },
       async run(rawInput, context) {
         const input = (rawInput ?? {}) as Record<string, unknown>;
-        controller.linkConversation(context.conversationId, context.workspace.id);
-        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
-        const res = await controller.ariaTreeInWorkspace(context.workspace.id, wsStorage, {
+        const scope = scopeOf(context);
+        const res = await controller.ariaTreeInWorkspace(scope, {
           url: typeof input.url === "string" && input.url.trim() ? input.url : undefined,
           rootSelector: typeof input.rootSelector === "string" && input.rootSelector.trim() ? input.rootSelector : undefined,
           interactiveOnly: input.interactiveOnly === true,
@@ -562,7 +556,7 @@ const host: CanvasHost<StageCanvasItemData> = {
 
     stage_logs: {
       description:
-        "Query captured console logs (all levels: log/info/warn/error/debug) and full network waterfall (status, timing, request payloads, response bodies) from the workspace's live Stage session.",
+        "Query captured console logs (all levels: log/info/warn/error/debug) and full network waterfall (status, timing, request payloads, response bodies) from this conversation's live Stage session.",
       input: {
         type: "object",
         properties: {
@@ -576,10 +570,9 @@ const host: CanvasHost<StageCanvasItemData> = {
       },
       async run(rawInput, context) {
         const input = (rawInput ?? {}) as Record<string, unknown>;
-        controller.linkConversation(context.conversationId, context.workspace.id);
-        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
+        const scope = scopeOf(context);
         const kind = input.kind === "console" || input.kind === "network" ? input.kind : "both";
-        const res = await controller.queryLogs(context.workspace.id, wsStorage, {
+        const res = await controller.queryLogs(scope, {
           kind,
           level: asConsoleLevel(input.level),
           urlContains: typeof input.urlContains === "string" ? input.urlContains : undefined,
@@ -652,8 +645,7 @@ const host: CanvasHost<StageCanvasItemData> = {
       },
       async run(rawInput, context) {
         const input = (rawInput ?? {}) as Record<string, unknown>;
-        controller.linkConversation(context.conversationId, context.workspace.id);
-        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
+        const scope = scopeOf(context);
         const patch: Partial<EmulationConfig> =
           input.reset === true
             ? { throttle: "online", reducedMotion: false, extraHeaders: {}, mocks: [] }
@@ -663,7 +655,7 @@ const host: CanvasHost<StageCanvasItemData> = {
                 ...(asStringMap(input.extraHeaders) ? { extraHeaders: asStringMap(input.extraHeaders) } : {}),
                 ...(asMockRules(input.mocks) !== undefined ? { mocks: asMockRules(input.mocks) } : {}),
               };
-        const next = await controller.setEmulation(context.workspace.id, wsStorage, patch);
+        const next = await controller.setEmulation(scope, patch);
         notifyWorkspace(context.workspace.id);
         return `Stage emulation updated: throttle=${next.throttle}, reducedMotion=${next.reducedMotion}, extraHeaders=${Object.keys(next.extraHeaders).length}, activeMocks=${next.mocks.filter((m) => m.enabled !== false).length}.`;
       },
@@ -681,9 +673,8 @@ const host: CanvasHost<StageCanvasItemData> = {
       },
       async run(rawInput, context) {
         const input = (rawInput ?? {}) as Record<string, unknown>;
-        controller.linkConversation(context.conversationId, context.workspace.id);
-        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
-        const results = await controller.runSuite(context.workspace.id, context.workspace.folder, wsStorage, {
+        const scope = scopeOf(context);
+        const results = await controller.runSuite(scope, context.workspace.folder, {
           flowIds: asStringArray(input.flowIds),
           saveAsBaseline: input.saveAsBaseline === true,
         });
@@ -693,7 +684,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         const allDiffs = results.flatMap((r) => r.diffs);
         const firstUrl = allShots[0]?.url ?? "";
         if (allDiffs.length > 0) {
-          const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
+          const itemData = controller.preserveItemMedia(scope, {
             kind: "diff",
             url: firstUrl,
             baselineUrl: allDiffs[0]!.baselineUrl,
@@ -708,7 +699,7 @@ const host: CanvasHost<StageCanvasItemData> = {
             data: itemData,
           });
         } else if (allShots.length > 0) {
-          const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
+          const itemData = controller.preserveItemMedia(scope, {
             kind: "snap",
             url: firstUrl,
             capturedAt: Date.now(),
@@ -739,7 +730,7 @@ const host: CanvasHost<StageCanvasItemData> = {
 
   async action(item: PluginItem<StageCanvasItemData>, rawAction: unknown, context: CanvasActionContext<StageCanvasItemData>) {
     const action = (rawAction ?? {}) as Record<string, unknown>;
-    controller.linkConversation(context.conversationId, context.workspace.id);
+    const scope = scopeOf(context);
     const current = hydrateItemData(item.data);
 
     switch (action.type) {
@@ -751,8 +742,8 @@ const host: CanvasHost<StageCanvasItemData> = {
         const y = Number(action.y);
         const shot = current.shots.find((s) => s.id === shotId);
         if (!shot || !Number.isFinite(x) || !Number.isFinite(y)) throw new Error("Invalid pin target.");
-        const pin = await controller.createPinForShot(context.workspace.id, shot, current.pins, { mode: "point", x, y }, "", context.storage);
-        const next = controller.preserveItemMedia(context.workspace.id, workspaceStorageOf(context.workspace.id, context.storage), { ...current, pins: [...current.pins, pin] });
+        const pin = await controller.createPinForShot(scope, shot, current.pins, { mode: "point", x, y });
+        const next = controller.preserveItemMedia(scope, { ...current, pins: [...current.pins, pin] });
         context.change(item.id, { data: next });
         return next.pins.at(-1) ?? pin;
       }
@@ -761,8 +752,8 @@ const host: CanvasHost<StageCanvasItemData> = {
         const box = asRect(action.box);
         const shot = current.shots.find((s) => s.id === shotId);
         if (!shot || !box) throw new Error("Invalid box pin target.");
-        const pin = await controller.createPinForShot(context.workspace.id, shot, current.pins, { mode: "box", box }, "", context.storage);
-        const next = controller.preserveItemMedia(context.workspace.id, workspaceStorageOf(context.workspace.id, context.storage), { ...current, pins: [...current.pins, pin] });
+        const pin = await controller.createPinForShot(scope, shot, current.pins, { mode: "box", box });
+        const next = controller.preserveItemMedia(scope, { ...current, pins: [...current.pins, pin] });
         context.change(item.id, { data: next });
         return next.pins.at(-1) ?? pin;
       }
@@ -794,8 +785,7 @@ const host: CanvasHost<StageCanvasItemData> = {
       }
       case "open-in-stage": {
         const shot = current.shots.find((s) => s.id === action.shotId) ?? current.shots[0];
-        const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
-        const res = await controller.liveOpen(context.workspace.id, wsStorage, shot?.url ?? current.url, shot?.viewport.id, shot?.theme);
+        const res = await controller.liveOpen(scope, shot?.url ?? current.url, shot?.viewport.id, shot?.theme);
         notifyWorkspace(context.workspace.id);
         return { url: res.shot.url };
       }
@@ -808,7 +798,7 @@ const host: CanvasHost<StageCanvasItemData> = {
       }
       case "get-network-body": {
         const requestId = String(action.requestId ?? "");
-        const body = await controller.getNetworkResponseBody(context.workspace.id, workspaceStorageOf(context.workspace.id, context.storage), requestId);
+        const body = await controller.getNetworkResponseBody(scope, requestId);
         return { body: body ?? null };
       }
       case "open-source": {
@@ -825,13 +815,15 @@ const host: CanvasHost<StageCanvasItemData> = {
   },
 
   workspaceTab: {
+    perConversation: true,
+
     state(context: WorkspaceTabContext) {
-      return controller.tabState(context.workspace.id, context.workspace.name, context.storage, context.workspace.folder);
+      return controller.tabState(tabScopeOf(context), context.workspace.name, context.workspace.folder);
     },
 
     async action(rawAction: unknown, context: WorkspaceTabContext) {
       const action = (rawAction ?? {}) as Record<string, unknown>;
-      const wsId = context.workspace.id;
+      const scope = tabScopeOf(context);
 
       const withRefresh = async <T>(fn: () => Promise<T>): Promise<T> => {
         context.changed();
@@ -844,7 +836,7 @@ const host: CanvasHost<StageCanvasItemData> = {
 
       switch (action.type) {
         case "set-config": {
-          controller.setConfig(wsId, context.storage, {
+          controller.setConfig(scope, {
             ...(typeof action.url === "string" ? { url: action.url } : {}),
             ...(asStringArray(action.selectedViewports) ? { selectedViewports: asStringArray(action.selectedViewports) } : {}),
             ...(asThemeMode(action.themeMode) ? { themeMode: asThemeMode(action.themeMode) } : {}),
@@ -855,18 +847,18 @@ const host: CanvasHost<StageCanvasItemData> = {
           return { ok: true };
         }
         case "add-route": {
-          const route = controller.addRoute(wsId, context.storage, String(action.url ?? ""), typeof action.label === "string" ? action.label : undefined);
+          const route = controller.addRoute(scope, String(action.url ?? ""), typeof action.label === "string" ? action.label : undefined);
           context.changed();
           return route;
         }
         case "remove-route": {
-          controller.removeRoute(wsId, context.storage, String(action.routeId ?? ""));
+          controller.removeRoute(scope, String(action.routeId ?? ""));
           context.changed();
           return { ok: true };
         }
         case "snap": {
           return withRefresh(async () => {
-            const result = await controller.capture(wsId, context.storage, {
+            const result = await controller.capture(scope, {
               url: typeof action.url === "string" && action.url.trim() ? action.url : undefined,
               viewports: asStringArray(action.viewports),
               themeMode: asThemeMode(action.themeMode),
@@ -879,8 +871,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         case "live-open": {
           return withRefresh(async () => {
             const res = await controller.liveOpen(
-              wsId,
-              context.storage,
+              scope,
               typeof action.url === "string" ? action.url : undefined,
               typeof action.viewport === "string" ? action.viewport : undefined,
               asThemeScheme(action.theme),
@@ -893,7 +884,7 @@ const host: CanvasHost<StageCanvasItemData> = {
           const y = Number(action.y);
           if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("Invalid click coordinates.");
           return withRefresh(async () => {
-            const res = await controller.liveClick(wsId, context.storage, x, y, {
+            const res = await controller.liveClick(scope, x, y, {
               button: action.button === "right" || action.button === "middle" ? action.button : "left",
               clickCount: typeof action.clickCount === "number" ? action.clickCount : 1,
               modifiers: asStringArray(action.modifiers),
@@ -908,7 +899,7 @@ const host: CanvasHost<StageCanvasItemData> = {
           const toY = Number(action.toY);
           if (![fromX, fromY, toX, toY].every(Number.isFinite)) throw new Error("Invalid drag coordinates.");
           return withRefresh(async () => {
-            const res = await controller.liveDrag(wsId, context.storage, fromX, fromY, toX, toY);
+            const res = await controller.liveDrag(scope, fromX, fromY, toX, toY);
             return { shotId: res.shot.id, url: res.shot.url };
           });
         }
@@ -917,7 +908,7 @@ const host: CanvasHost<StageCanvasItemData> = {
           const y = Number(action.y);
           if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("Invalid hover coordinates.");
           return withRefresh(async () => {
-            const res = await controller.liveHover(wsId, context.storage, x, y);
+            const res = await controller.liveHover(scope, x, y);
             return { shotId: res.shot.id };
           });
         }
@@ -925,7 +916,7 @@ const host: CanvasHost<StageCanvasItemData> = {
           const x = Number(action.x);
           const y = Number(action.y);
           if (Number.isFinite(x) && Number.isFinite(y)) {
-            await controller.liveMovePointerSilent(wsId, context.storage, x, y);
+            await controller.liveMovePointerSilent(scope, x, y);
           }
           return { ok: true };
         }
@@ -933,7 +924,7 @@ const host: CanvasHost<StageCanvasItemData> = {
           const text = String(action.text ?? "");
           if (!text) return { ok: true };
           return withRefresh(async () => {
-            const res = await controller.liveType(wsId, context.storage, text);
+            const res = await controller.liveType(scope, text);
             return { shotId: res.shot.id };
           });
         }
@@ -941,7 +932,7 @@ const host: CanvasHost<StageCanvasItemData> = {
           const key = String(action.key ?? "");
           if (!key) throw new Error("Missing key name.");
           return withRefresh(async () => {
-            const res = await controller.livePress(wsId, context.storage, key, asStringArray(action.modifiers));
+            const res = await controller.livePress(scope, key, asStringArray(action.modifiers));
             return { shotId: res.shot.id, url: res.shot.url };
           });
         }
@@ -951,30 +942,29 @@ const host: CanvasHost<StageCanvasItemData> = {
           const x = typeof action.x === "number" ? action.x : undefined;
           const y = typeof action.y === "number" ? action.y : undefined;
           return withRefresh(async () => {
-            const res = await controller.liveScroll(wsId, context.storage, deltaX, deltaY, x, y);
+            const res = await controller.liveScroll(scope, deltaX, deltaY, x, y);
             return { shotId: res.shot.id };
           });
         }
         case "live-back":
           return withRefresh(async () => {
-            const res = await controller.liveBack(wsId, context.storage);
+            const res = await controller.liveBack(scope);
             return { shotId: res.shot.id, url: res.shot.url };
           });
         case "live-forward":
           return withRefresh(async () => {
-            const res = await controller.liveForward(wsId, context.storage);
+            const res = await controller.liveForward(scope);
             return { shotId: res.shot.id, url: res.shot.url };
           });
         case "live-reload":
           return withRefresh(async () => {
-            const res = await controller.liveReload(wsId, context.storage);
+            const res = await controller.liveReload(scope);
             return { shotId: res.shot.id, url: res.shot.url };
           });
         case "live-configure":
           return withRefresh(async () => {
             const res = await controller.liveConfigure(
-              wsId,
-              context.storage,
+              scope,
               typeof action.viewport === "string" ? action.viewport : undefined,
               asThemeScheme(action.theme),
             );
@@ -982,12 +972,12 @@ const host: CanvasHost<StageCanvasItemData> = {
           });
         case "live-new-tab":
           return withRefresh(async () => {
-            const res = await controller.liveNewTab(wsId, context.storage, typeof action.url === "string" ? action.url : undefined);
+            const res = await controller.liveNewTab(scope, typeof action.url === "string" ? action.url : undefined);
             return { shotId: res.shot.id, url: res.shot.url };
           });
         case "live-switch-tab":
           return withRefresh(async () => {
-            const res = await controller.liveSwitchTab(wsId, context.storage, {
+            const res = await controller.liveSwitchTab(scope, {
               targetId: typeof action.targetId === "string" ? action.targetId : undefined,
               index: typeof action.index === "number" ? action.index : undefined,
               urlContains: typeof action.urlContains === "string" ? action.urlContains : undefined,
@@ -996,43 +986,42 @@ const host: CanvasHost<StageCanvasItemData> = {
           });
         case "live-close-tab":
           return withRefresh(async () => {
-            return controller.liveCloseTab(wsId, context.storage, typeof action.targetId === "string" ? action.targetId : undefined);
+            return controller.liveCloseTab(scope, typeof action.targetId === "string" ? action.targetId : undefined);
           });
         case "live-frame": {
           // Lock-free screencast frame poller — intentionally does NOT call context.changed().
           const sinceSeq = typeof action.sinceSeq === "number" ? action.sinceSeq : 0;
-          return controller.pollLiveFrame(wsId, context.storage, sinceSeq);
+          return controller.pollLiveFrame(scope, sinceSeq);
         }
         case "live-stop-stream": {
-          await controller.stopLiveScreencast(wsId, context.storage);
+          await controller.stopLiveScreencast(scope);
           return { ok: true };
         }
         case "live-hover-inspect": {
           const x = Number(action.x);
           const y = Number(action.y);
           if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-          return controller.hoverInspect(wsId, context.storage, x, y);
+          return controller.hoverInspect(scope, x, y);
         }
         case "live-clear":
           return withRefresh(async () => {
-            await controller.liveClearSession(wsId, context.storage);
+            await controller.liveClearSession(scope);
             return { ok: true };
           });
         case "switch-profile": {
-          const res = await controller.switchProfile(wsId, context.storage, String(action.profile ?? "default"));
+          const res = await controller.switchProfile(scope, String(action.profile ?? "default"));
           context.changed();
           return res;
         }
         case "delete-profile": {
-          await controller.deleteProfile(wsId, context.storage, String(action.profile ?? ""));
+          await controller.deleteProfile(scope, String(action.profile ?? ""));
           context.changed();
           return { ok: true };
         }
         case "open-visible-chrome": {
           const status = await controller.openVisibleChromeForLogin(
-            wsId,
-            context.storage,
-            typeof action.url === "string" ? action.url : undefined,
+              scope,
+              typeof action.url === "string" ? action.url : undefined,
             () => context.changed(),
           );
           context.changed();
@@ -1040,7 +1029,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         }
         case "reconnect-visible-chrome": {
           return withRefresh(async () => {
-            const res = await controller.reconnectFromVisibleChrome(wsId, context.storage);
+            const res = await controller.reconnectFromVisibleChrome(scope);
             return { shotId: res?.shot.id ?? null, url: res?.shot.url ?? null };
           });
         }
@@ -1051,12 +1040,12 @@ const host: CanvasHost<StageCanvasItemData> = {
             ...(asStringMap(action.extraHeaders) ? { extraHeaders: asStringMap(action.extraHeaders) } : {}),
             ...(asMockRules(action.mocks) !== undefined ? { mocks: asMockRules(action.mocks) } : {}),
           };
-          const next = await controller.setEmulation(wsId, context.storage, patch);
+          const next = await controller.setEmulation(scope, patch);
           context.changed();
           return next;
         }
         case "add-mock": {
-          const rule = await controller.addMockRule(wsId, context.storage, {
+          const rule = await controller.addMockRule(scope, {
             urlPattern: String(action.urlPattern ?? ""),
             method: typeof action.method === "string" ? action.method : undefined,
             block: action.block === true,
@@ -1068,36 +1057,36 @@ const host: CanvasHost<StageCanvasItemData> = {
           return rule;
         }
         case "remove-mock": {
-          await controller.removeMockRule(wsId, context.storage, String(action.mockId ?? ""));
+          await controller.removeMockRule(scope, String(action.mockId ?? ""));
           context.changed();
           return { ok: true };
         }
         case "toggle-mock": {
-          await controller.toggleMockRule(wsId, context.storage, String(action.mockId ?? ""));
+          await controller.toggleMockRule(scope, String(action.mockId ?? ""));
           context.changed();
           return { ok: true };
         }
         case "get-network-body": {
-          const body = await controller.getNetworkResponseBody(wsId, context.storage, String(action.requestId ?? ""));
+          const body = await controller.getNetworkResponseBody(scope, String(action.requestId ?? ""));
           return { body: body ?? null };
         }
         case "get-storage": {
-          return controller.getStorage(wsId, context.storage);
+          return controller.getStorage(scope);
         }
         case "clear-diagnostics": {
-          controller.clearDiagnostics(wsId, context.storage);
+          controller.clearDiagnostics(scope);
           context.changed();
           return { ok: true };
         }
         case "format-diagnostic": {
           const kind = action.kind === "console" || action.kind === "network" || action.kind === "a11y" ? action.kind : null;
           if (!kind || !action.payload || typeof action.payload !== "object") throw new Error("Invalid diagnostic payload.");
-          const url = typeof action.url === "string" ? action.url : controller.readPersisted(wsId, context.storage).url;
+          const url = typeof action.url === "string" ? action.url : controller.readPersisted(scope).url;
           return { text: formatDiagnosticPrompt(kind, url, action.payload as ConsoleEntry | NetworkEntry | A11yIssue) };
         }
         case "save-flow": {
           const steps = Array.isArray(action.steps) ? parseActSteps(action.steps, { allowEmpty: true }) : [];
-          const flow = controller.saveFlow(wsId, context.storage, {
+          const flow = controller.saveFlow(scope, {
             id: typeof action.id === "string" ? action.id : undefined,
             name: String(action.name ?? ""),
             url: typeof action.url === "string" ? action.url : undefined,
@@ -1109,16 +1098,15 @@ const host: CanvasHost<StageCanvasItemData> = {
           return flow;
         }
         case "remove-flow": {
-          controller.removeFlow(wsId, context.storage, String(action.flowId ?? ""));
+          controller.removeFlow(scope, String(action.flowId ?? ""));
           context.changed();
           return { ok: true };
         }
         case "run-flow": {
           return withRefresh(async () => {
             const res = await controller.runFlow(
-              wsId,
+              scope,
               context.workspace.folder,
-              context.storage,
               String(action.flowId ?? ""),
               { saveAsBaseline: action.saveAsBaseline === true },
             );
@@ -1127,7 +1115,8 @@ const host: CanvasHost<StageCanvasItemData> = {
         }
         case "run-suite": {
           return withRefresh(async () => {
-            const results = await controller.runSuite(wsId, context.workspace.folder, context.storage, {
+            const results = await controller.runSuite(scope,
+              context.workspace.folder, {
               flowIds: asStringArray(action.flowIds),
               saveAsBaseline: action.saveAsBaseline === true,
             });
@@ -1148,17 +1137,17 @@ const host: CanvasHost<StageCanvasItemData> = {
           return { ok: opened, path: resolved, line };
         }
         case "set-baseline": {
-          const count = controller.setBaselineFromCurrent(wsId, context.storage);
+          const count = controller.setBaselineFromCurrent(scope);
           context.changed();
           return { count };
         }
         case "clear-baselines": {
-          controller.clearBaselines(wsId, context.storage);
+          controller.clearBaselines(scope);
           context.changed();
           return { ok: true };
         }
         case "pin-at": {
-          const pin = await controller.pinInWorkspace(wsId, context.storage, String(action.shotId ?? ""), {
+          const pin = await controller.pinInWorkspace(scope, String(action.shotId ?? ""), {
             mode: "point",
             x: Number(action.x),
             y: Number(action.y),
@@ -1169,28 +1158,28 @@ const host: CanvasHost<StageCanvasItemData> = {
         case "pin-box": {
           const box = asRect(action.box);
           if (!box) throw new Error("Invalid box selection.");
-          const pin = await controller.pinInWorkspace(wsId, context.storage, String(action.shotId ?? ""), { mode: "box", box });
+          const pin = await controller.pinInWorkspace(scope, String(action.shotId ?? ""), { mode: "box", box });
           context.changed();
           return pin;
         }
         case "update-pin": {
-          controller.updatePinNote(wsId, context.storage, String(action.pinId ?? ""), String(action.note ?? ""));
+          controller.updatePinNote(scope, String(action.pinId ?? ""), String(action.note ?? ""));
           context.changed();
           return { ok: true };
         }
         case "remove-pin": {
-          controller.removePin(wsId, context.storage, String(action.pinId ?? ""));
+          controller.removePin(scope, String(action.pinId ?? ""));
           context.changed();
           return { ok: true };
         }
         case "clear-pins": {
-          controller.clearPins(wsId, context.storage);
+          controller.clearPins(scope);
           context.changed();
           return { ok: true };
         }
         case "format-pins": {
-          const text = controller.formatWorkspacePins(wsId, 
-            context.storage,
+          const text = controller.formatWorkspacePins(
+            scope,
             asStringArray(action.pinIds),
             typeof action.extraNote === "string" ? action.extraNote : undefined,
           );
@@ -1208,8 +1197,9 @@ const host: CanvasHost<StageCanvasItemData> = {
 
   async activity(event: PluginActivityEvent) {
     if (event.kind !== "turn-started" && event.kind !== "turn-ended") return;
-    const ids = bgContext ? bgContext.workspaces().map((w) => w.id) : [];
-    await controller.handleTurnActivity(event.kind, event.conversationId, event.ended, ids, workspaceHandle);
+    const { kind, conversationId, workspaceId, ended } = event;
+    const handle = workspaceHandle(workspaceId);
+    if (handle) await controller.handleTurnActivity(kind, { workspaceId, conversationId, storage: handle.storage }, ended, handle.changed);
   },
 };
 

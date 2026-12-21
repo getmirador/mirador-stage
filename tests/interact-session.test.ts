@@ -8,6 +8,7 @@ import { discoverBrowser } from "../stage/cdp.ts";
 import { StageController } from "../stage/controller.ts";
 import { diffPngs } from "../stage/diff.ts";
 import type { StageCanvasItemData } from "../stage/model.ts";
+import { scopeIn } from "./stage-scope.ts";
 import { pointStageCacheAt } from "./stage-cache-env.ts";
 
 function memoryStorage(): CanvasPluginStorage {
@@ -135,22 +136,22 @@ describe.skipIf(!browserInfo.available)("Stage v2 live interactive session and s
       const ws = "ws-live";
 
       // 1. Open interactive app
-      const opened = await controller.liveOpen(ws, storage, `${baseUrl}/`, "desktop", "light");
+      const opened = await controller.liveOpen(scopeIn(ws, storage), `${baseUrl}/`, "desktop", "light");
       expect(opened.shot.title).toBe("Interactive App");
 
       // 2. Locate and click the counter button via real coordinates
-      const incEl = await controller.inspectStandalone(ws, { useLiveSession: true, selector: "#inc-btn" });
+      const incEl = await controller.inspectStandalone(scopeIn(ws, storage), { useLiveSession: true, selector: "#inc-btn" });
       expect(incEl.inspection).not.toBeNull();
       const bx = incEl.inspection!.rect.x + incEl.inspection!.rect.width / 2;
       const by = incEl.inspection!.rect.y + incEl.inspection!.rect.height / 2;
 
-      const clicked = await controller.liveClick(ws, storage, bx, by);
+      const clicked = await controller.liveClick(scopeIn(ws, storage), bx, by);
       expect(clicked.shot.title).toBe("Interactive App (1)");
       const clickDiff = diffPngs(await Bun.file(opened.shot.imagePath).bytes(), await Bun.file(clicked.shot.imagePath).bytes());
       expect(clickDiff.changedPixels).toBeGreaterThan(0);
 
       // 3. Drive form fill + modal open with act(), then Pin inside the LIVE open modal without re-navigating!
-      const modalOpened = await controller.act(ws, storage, {
+      const modalOpened = await controller.act(scopeIn(ws, storage), {
         steps: [
           { action: "fill", selector: "#name-input", value: "Mirador" },
           { action: "click", text: "Open greeting modal" },
@@ -159,37 +160,37 @@ describe.skipIf(!browserInfo.available)("Stage v2 live interactive session and s
       });
       expect(modalOpened.stepLog.length).toBe(3);
 
-      const modalHeading = await controller.inspectStandalone(ws, { useLiveSession: true, selector: "#modal-heading" });
+      const modalHeading = await controller.inspectStandalone(scopeIn(ws, storage), { useLiveSession: true, selector: "#modal-heading" });
       expect(modalHeading.inspection?.textPreview).toBe("Hello, Mirador!");
 
-      const modalBtn = await controller.inspectStandalone(ws, { useLiveSession: true, selector: '[data-testid="modal-confirm-btn"]' });
+      const modalBtn = await controller.inspectStandalone(scopeIn(ws, storage), { useLiveSession: true, selector: '[data-testid="modal-confirm-btn"]' });
       expect(modalBtn.inspection).not.toBeNull();
       const mx = modalBtn.inspection!.rect.x + modalBtn.inspection!.rect.width / 2;
       const my = modalBtn.inspection!.rect.y + modalBtn.inspection!.rect.height / 2;
 
-      const pin = await controller.pinInWorkspace(ws, storage, modalOpened.shot.id, { mode: "point", x: mx, y: my }, "Style confirm button");
+      const pin = await controller.pinInWorkspace(scopeIn(ws, storage), modalOpened.shot.id, { mode: "point", x: mx, y: my }, "Style confirm button");
       expect(pin.inspection?.selector).toBe('[data-testid="modal-confirm-btn"]');
       expect(pin.cropPath && existsSync(pin.cropPath)).toBe(true);
 
       // 4. Navigate to /page2 via click, verify Back & Forward history
-      const page2 = await controller.act(ws, storage, { steps: [{ action: "click", selector: "#next-link" }] });
+      const page2 = await controller.act(scopeIn(ws, storage), { steps: [{ action: "click", selector: "#next-link" }] });
       expect(page2.shot.url).toBe(`${baseUrl}/page2`);
       expect(page2.live.canGoBack).toBe(true);
 
-      const back = await controller.liveBack(ws, storage);
+      const back = await controller.liveBack(scopeIn(ws, storage));
       expect(back.shot.url).toBe(`${baseUrl}/`);
       expect(back.live.canGoForward).toBe(true);
 
-      const fwd = await controller.liveForward(ws, storage);
+      const fwd = await controller.liveForward(scopeIn(ws, storage));
       expect(fwd.shot.url).toBe(`${baseUrl}/page2`);
 
       // 5. Cookie persistence across navigation and Clear session
-      await controller.liveOpen(ws, storage, `${baseUrl}/login`);
-      const secretAuthed = await controller.liveOpen(ws, storage, `${baseUrl}/secret`);
+      await controller.liveOpen(scopeIn(ws, storage), `${baseUrl}/login`);
+      const secretAuthed = await controller.liveOpen(scopeIn(ws, storage), `${baseUrl}/secret`);
       expect(secretAuthed.shot.title).toBe("Secret OK");
 
-      await controller.liveClearSession(ws, storage);
-      const secretCleared = await controller.liveOpen(ws, storage, `${baseUrl}/secret`);
+      await controller.liveClearSession(scopeIn(ws, storage));
+      const secretCleared = await controller.liveOpen(scopeIn(ws, storage), `${baseUrl}/secret`);
       expect(secretCleared.shot.title).toBe("Login Required");
     },
     30_000,
@@ -200,17 +201,17 @@ describe.skipIf(!browserInfo.available)("Stage v2 live interactive session and s
     async () => {
       const storage = memoryStorage();
       const ws = "ws-routes";
-      const routeUrls = () => controller.tabState(ws, "Fixture", storage).routes.map((r) => r.url);
+      const routeUrls = () => controller.tabState(scopeIn(ws, storage), "Fixture").routes.map((r) => r.url);
 
-      await controller.liveOpen(ws, storage, `${baseUrl}/`, "desktop", "light");
-      await controller.act(ws, storage, { steps: [{ action: "click", selector: "#next-link" }] });
-      await controller.capture(ws, storage, {});
-      await controller.liveBack(ws, storage);
-      await controller.liveReload(ws, storage);
-      await controller.liveOpen(ws, storage);
+      await controller.liveOpen(scopeIn(ws, storage), `${baseUrl}/`, "desktop", "light");
+      await controller.act(scopeIn(ws, storage), { steps: [{ action: "click", selector: "#next-link" }] });
+      await controller.capture(scopeIn(ws, storage), {});
+      await controller.liveBack(scopeIn(ws, storage));
+      await controller.liveReload(scopeIn(ws, storage));
+      await controller.liveOpen(scopeIn(ws, storage));
       expect(routeUrls()).toEqual([`${baseUrl}/`]);
 
-      await controller.act(ws, storage, { url: `${baseUrl}/login`, steps: [{ action: "wait", text: "Signed in" }] });
+      await controller.act(scopeIn(ws, storage), { url: `${baseUrl}/login`, steps: [{ action: "wait", text: "Signed in" }] });
       expect(routeUrls()).toEqual([`${baseUrl}/login`, `${baseUrl}/`]);
     },
     30_000,

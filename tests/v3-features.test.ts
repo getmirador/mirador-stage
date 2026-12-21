@@ -7,6 +7,7 @@ import host, { closeStageBrowsers } from "../host.ts";
 import { discoverBrowser } from "../stage/cdp.ts";
 import { StageController } from "../stage/controller.ts";
 import type { StageCanvasItemData } from "../stage/model.ts";
+import { scopeIn } from "./stage-scope.ts";
 import { pointStageCacheAt } from "./stage-cache-env.ts";
 
 function memoryStorage(): CanvasPluginStorage {
@@ -170,32 +171,32 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
       const storageB = memoryStorage();
 
       // Workspace A sets role=alice on default profile
-      await controller.liveOpen("ws-iso-a", storageA, `${baseUrl}/set-role?role=alice`);
-      const whoA = await controller.liveOpen("ws-iso-a", storageA, `${baseUrl}/whoami`);
+      await controller.liveOpen(scopeIn("ws-iso-a", storageA), `${baseUrl}/set-role?role=alice`);
+      const whoA = await controller.liveOpen(scopeIn("ws-iso-a", storageA), `${baseUrl}/whoami`);
       expect(whoA.shot.title).toBe("Role:alice");
 
       // Workspace B on the EXACT same host/port must NOT see Workspace A's cookie!
-      const whoB = await controller.liveOpen("ws-iso-b", storageB, `${baseUrl}/whoami`);
+      const whoB = await controller.liveOpen(scopeIn("ws-iso-b", storageB), `${baseUrl}/whoami`);
       expect(whoB.shot.title).toBe("Role:anon");
 
       // Named auth profile "admin" inside Workspace A is also isolated from "default"
-      await controller.switchProfile("ws-iso-a", storageA, "admin");
-      const whoAdminInitial = await controller.liveOpen("ws-iso-a", storageA, `${baseUrl}/whoami`);
+      await controller.switchProfile(scopeIn("ws-iso-a", storageA), "admin");
+      const whoAdminInitial = await controller.liveOpen(scopeIn("ws-iso-a", storageA), `${baseUrl}/whoami`);
       expect(whoAdminInitial.shot.title).toBe("Role:anon");
-      await controller.liveOpen("ws-iso-a", storageA, `${baseUrl}/set-role?role=superadmin`);
-      const whoAdmin = await controller.liveOpen("ws-iso-a", storageA, `${baseUrl}/whoami`);
+      await controller.liveOpen(scopeIn("ws-iso-a", storageA), `${baseUrl}/set-role?role=superadmin`);
+      const whoAdmin = await controller.liveOpen(scopeIn("ws-iso-a", storageA), `${baseUrl}/whoami`);
       expect(whoAdmin.shot.title).toBe("Role:superadmin");
 
       // Switch back to default -> still alice!
-      await controller.switchProfile("ws-iso-a", storageA, "default");
-      const whoAStill = await controller.liveOpen("ws-iso-a", storageA, `${baseUrl}/whoami`);
+      await controller.switchProfile(scopeIn("ws-iso-a", storageA), "default");
+      const whoAStill = await controller.liveOpen(scopeIn("ws-iso-a", storageA), `${baseUrl}/whoami`);
       expect(whoAStill.shot.title).toBe("Role:alice");
 
       // Delete "admin" profile cleanly
-      await controller.deleteProfile("ws-iso-a", storageA, "admin");
+      await controller.deleteProfile(scopeIn("ws-iso-a", storageA), "admin");
 
       // fullPage: true must work on the FIRST viewport (tall page > 900px)
-      const fullCap = await controller.capture("ws-iso-a", storageA, {
+      const fullCap = await controller.capture(scopeIn("ws-iso-a", storageA), {
         url: `${baseUrl}/`,
         viewports: ["desktop"],
         themeMode: "light",
@@ -204,7 +205,7 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
       expect(fullCap.shots[0]!.height).toBeGreaterThan(1200);
 
       // Published media preservation places PNGs under published/ safe from rolling cache pruning
-      const preserved = controller.preserveItemMedia("ws-iso-a", storageA, {
+      const preserved = controller.preserveItemMedia(scopeIn("ws-iso-a", storageA), {
         kind: "snap",
         url: `${baseUrl}/`,
         capturedAt: Date.now(),
@@ -223,12 +224,12 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
       const storage = memoryStorage();
       const ws = "ws-devtools";
 
-      await controller.liveOpen(ws, storage, `${baseUrl}/`, "desktop", "light");
+      await controller.liveOpen(scopeIn(ws, storage), `${baseUrl}/`, "desktop", "light");
       // Brief pause for /api/boot response body fetch to complete
       await new Promise((r) => setTimeout(r, 250));
 
       // Full console logs (including console.log & console.warn) + full network with response body
-      const logs = await controller.queryLogs(ws, storage, { kind: "both", includeBodies: true });
+      const logs = await controller.queryLogs(scopeIn(ws, storage), { kind: "both", includeBodies: true });
       expect(logs.consoleLogs.some((c) => c.level === "log" && c.text.includes("stage-v3-info-log"))).toBe(true);
       expect(logs.consoleLogs.some((c) => c.level === "warning" && c.text.includes("stage-v3-warn-log"))).toBe(true);
       const bootReq = logs.networkEntries.find((n) => n.url.includes("/api/boot"));
@@ -236,46 +237,46 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
       expect(bootReq?.responseBody).toContain("alpha");
 
       // Storage snapshot includes localStorage
-      const store = await controller.getStorage(ws, storage);
+      const store = await controller.getStorage(scopeIn(ws, storage));
       expect(store?.localStorage.stage_key).toBe("stage_val");
 
       // stage_eval
-      const evalRes = await controller.evalInWorkspace(ws, storage, { expression: "document.querySelectorAll('button').length" });
+      const evalRes = await controller.evalInWorkspace(scopeIn(ws, storage), { expression: "document.querySelectorAll('button').length" });
       expect(evalRes.value).toBe(3);
 
       // ARIA accessibility tree
-      const tree = await controller.ariaTreeInWorkspace(ws, storage, { interactiveOnly: true });
+      const tree = await controller.ariaTreeInWorkspace(scopeIn(ws, storage), { interactiveOnly: true });
       expect(tree.nodes.some((n) => n.role === "combobox" && n.selector === "#plan-select")).toBe(true);
       expect(tree.nodes.some((n) => n.role === "checkbox" && n.selector === "#agree-chk")).toBe(true);
       expect(tree.nodes.some((n) => n.role === "link" && n.selector === "#popup-link")).toBe(true);
 
       // Box-model in hoverInspect & inspectStandalone
-      const hero = await controller.inspectStandalone(ws, { useLiveSession: true, selector: '[data-testid="hero-box"]' }, storage);
+      const hero = await controller.inspectStandalone(scopeIn(ws, storage), { useLiveSession: true, selector: '[data-testid="hero-box"]' });
       expect(hero.inspection?.boxModel?.margin.top).toBe(12);
       expect(hero.inspection?.boxModel?.padding.top).toBe(14);
       expect(hero.inspection?.boxModel?.border.top).toBe(2);
 
       const cx = hero.inspection!.rect.x + hero.inspection!.rect.width / 2;
       const cy = hero.inspection!.rect.y + hero.inspection!.rect.height / 2;
-      const hovered = await controller.hoverInspect(ws, storage, cx, cy);
+      const hovered = await controller.hoverInspect(scopeIn(ws, storage), cx, cy);
       expect(hovered?.selector).toBe('[data-testid="hero-box"]');
       expect(hovered?.boxModel?.padding.left).toBe(18);
 
       // Live CDP screencast delivers a JPEG frame on live DOM repaint
-      const firstPoll = await controller.pollLiveFrame(ws, storage, 0);
+      const firstPoll = await controller.pollLiveFrame(scopeIn(ws, storage), 0);
       expect(firstPoll.active).toBe(true);
-      await controller.evalInWorkspace(ws, storage, { expression: "document.body.style.background = '#fef08a'; 'painted'" });
+      await controller.evalInWorkspace(scopeIn(ws, storage), { expression: "document.body.style.background = '#fef08a'; 'painted'" });
       let gotJpeg = false;
       for (let i = 0; i < 12; i++) {
         await new Promise((r) => setTimeout(r, 120));
-        const polled = await controller.pollLiveFrame(ws, storage, firstPoll.seq);
+        const polled = await controller.pollLiveFrame(scopeIn(ws, storage), firstPoll.seq);
         if (polled.changed && polled.frameDataUrl?.startsWith("data:image/jpeg;base64,")) {
           gotJpeg = true;
           break;
         }
       }
       expect(gotJpeg).toBe(true);
-      await controller.stopLiveScreencast(ws, storage);
+      await controller.stopLiveScreencast(scopeIn(ws, storage));
     },
     45_000,
   );
@@ -291,7 +292,7 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
 
       // Configure emulation: reducedMotion + extra header + mock /api/items to return 500 JSON
       seenExtraHeader = "";
-      await controller.setEmulation(ws, storage, {
+      await controller.setEmulation(scopeIn(ws, storage), {
         reducedMotion: true,
         extraHeaders: { "X-Stage-Test": "mirador-v3" },
         mocks: [
@@ -305,7 +306,7 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
         ],
       });
 
-      const res = await controller.act(ws, storage, {
+      const res = await controller.act(scopeIn(ws, storage), {
         url: `${baseUrl}/`,
         viewport: "desktop",
         theme: "light",
@@ -329,14 +330,14 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
       expect(seenExtraHeader).toBe("mirador-v3");
 
       // Verify reducedMotion emulated media is active
-      const reduced = await controller.evalInWorkspace(ws, storage, {
+      const reduced = await controller.evalInWorkspace(scopeIn(ws, storage), {
         expression: "window.matchMedia('(prefers-reduced-motion: reduce)').matches",
       });
       expect(reduced.value).toBe(true);
 
       // Verify keyboard chord (Meta+a / Control+a + Backspace) clears #note-input
       const accel = process.platform === "darwin" ? "Meta+a" : "Control+a";
-      await controller.act(ws, storage, {
+      await controller.act(scopeIn(ws, storage), {
         steps: [
           { action: "click", selector: "#note-input" },
           { action: "press", key: accel },
@@ -344,11 +345,11 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
           { action: "type", text: "replaced" },
         ],
       });
-      const val = await controller.evalInWorkspace(ws, storage, { expression: "document.getElementById('note-input').value" });
+      const val = await controller.evalInWorkspace(scopeIn(ws, storage), { expression: "document.getElementById('note-input').value" });
       expect(val.value).toBe("replaced");
 
       // Verify multi-tab popup tracking (target="_blank") + switchTab + closeTab
-      const popupRun = await controller.act(ws, storage, {
+      const popupRun = await controller.act(scopeIn(ws, storage), {
         steps: [
           { action: "click", selector: "#popup-link" },
           { action: "wait", ms: 400 },

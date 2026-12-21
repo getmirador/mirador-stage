@@ -1,6 +1,6 @@
 # Stage for Mirador
 
-Live web UI visual review, DevTools console/network/eval, DOM-aware Point-and-Ask, and before/after diffing for Mirador (plugin API 36: workspace-scoped `workspaceTab`, canvas items, on-demand MCP tools, `guide.md`, and `activity` turn watcher).
+Live web UI visual review, DevTools console/network/eval, DOM-aware Point-and-Ask, and before/after diffing for Mirador (plugin API 41: `workspaceTab` with a state per conversation, canvas items, on-demand MCP tools, `guide.md`, and `activity` turn watcher).
 
 - Bun and strict TypeScript everywhere; imports carry `.ts` / `.tsx` extensions. React 19 for `view/`, bundled into `dist/view.js` by `scripts/build-view.ts`.
 - Zero npm runtime dependencies on the host: direct Chrome DevTools Protocol over Bun's native WebSocket (`stage/cdp.ts`) and pure TypeScript PNG decode/encode/crop/diff over `node:zlib` (`stage/png.ts`, `stage/diff.ts`).

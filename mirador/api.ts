@@ -1,5 +1,5 @@
 /**
- * Mirador's canvas plugin API (v32) as Stage uses it: workspaceTab, canvas items, on-demand tools,
+ * Mirador's canvas plugin API (v41) as Stage uses it: workspaceTab, canvas items, on-demand tools,
  * activity hooks, background workspace updates, and the view bridge.
  */
 
@@ -66,12 +66,16 @@ export interface CanvasTool<Data = unknown> {
 
 export interface WorkspaceTabContext {
   workspace: PluginWorkspace;
+  /** The conversation the tab is open in; null in background work and for a client that names none, such as an older phone app. */
+  conversationId: string | null;
   storage: CanvasPluginStorage;
   sharedStorage: CanvasPluginStorage;
   changed(): void;
 }
 
 export interface WorkspaceTab<State = unknown> {
+  /** The tab has a state of its own in each conversation it is open in. */
+  perConversation?: boolean;
   shows?(context: WorkspaceTabContext): boolean | Promise<boolean>;
   state(context: WorkspaceTabContext): State | Promise<State>;
   action?(action: unknown, context: WorkspaceTabContext): unknown;
@@ -87,6 +91,7 @@ export interface PluginActivityEvent {
   kind: "user-message" | "turn-started" | "turn-ended" | "tool-started" | "tool-ended";
   conversationId: string;
   conversationTitle: string;
+  workspaceId: string;
   sessionId: string | null;
   at: number;
   ended?: "finished" | "stopped" | "failed";

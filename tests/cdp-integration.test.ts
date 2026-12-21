@@ -8,6 +8,7 @@ import { discoverBrowser } from "../stage/cdp.ts";
 import { StageController } from "../stage/controller.ts";
 import { diffPngs } from "../stage/diff.ts";
 import type { StageCanvasItemData } from "../stage/model.ts";
+import { scopeIn } from "./stage-scope.ts";
 import { pointStageCacheAt } from "./stage-cache-env.ts";
 
 function memoryStorage(): CanvasPluginStorage {
@@ -109,7 +110,7 @@ describe.skipIf(!browserInfo.available)("Stage direct CDP integration", () => {
     "captures light/dark themes, detects console/network/a11y issues, pins DOM elements, and diffs v1 vs v2",
     async () => {
       const storage = memoryStorage();
-      const { shots } = await controller.capture("ws-1", storage, {
+      const { shots } = await controller.capture(scopeIn("ws-1", storage), {
         url: `${baseUrl}/v1`,
         viewports: ["desktop"],
         themeMode: "both",
@@ -135,7 +136,7 @@ describe.skipIf(!browserInfo.available)("Stage direct CDP integration", () => {
       expect(light.a11yIssues.some((i) => i.rule === "color-contrast")).toBe(true);
 
       // Inspect by selector to locate exact coordinates, then click-pin at its center
-      const inspected = await controller.inspectStandalone("ws-1", {
+      const inspected = await controller.inspectStandalone(scopeIn("ws-1", storage), {
         url: `${baseUrl}/v1`,
         viewport: "desktop",
         theme: "light",
@@ -147,12 +148,12 @@ describe.skipIf(!browserInfo.available)("Stage direct CDP integration", () => {
 
       const centerX = inspected.inspection!.rect.x + inspected.inspection!.rect.width / 2;
       const centerY = inspected.inspection!.rect.y + inspected.inspection!.rect.height / 2;
-      const pin = await controller.pinInWorkspace("ws-1", storage, light.id, { mode: "point", x: centerX, y: centerY }, "Align button");
+      const pin = await controller.pinInWorkspace(scopeIn("ws-1", storage), light.id, { mode: "point", x: centerX, y: centerY }, "Align button");
       expect(pin.inspection?.selector).toBe('[data-testid="save-button"]');
       expect(pin.cropPath && existsSync(pin.cropPath)).toBe(true);
 
       // Compare v2 against v1 baseline
-      const compared = await controller.compare("ws-1", storage, {
+      const compared = await controller.compare(scopeIn("ws-1", storage), {
         url: `${baseUrl}/v2`,
         baselineUrl: `${baseUrl}/v1`,
         viewports: ["desktop"],

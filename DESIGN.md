@@ -13,6 +13,9 @@ Target Web App (localhost / file://)
   Direct CDP Driver (stage/cdp.ts, stage/cdp-helpers.ts, stage/browser.ts, stage/session.ts)
   - Auto-discovers Chrome / Chromium / Brave / Edge / Playwright Chromium
   - Per-workspace, per-profile isolated Chrome user-data-dir (profiles/<name>/)
+  - One Chrome per workspace and profile, shared by its conversations; each conversation's page has a window of its own,
+    as Chrome stops answering for a page behind another in the same window
+  - A conversation's tabs are the page it opened and the popups that name it as their opener
   - Visible Chrome login handoff releasing SingletonLock for OAuth / SSO / 2FA
   - Live CDP Page.startScreencast JPEG frames (memory-only, auto-stops when hidden)
   - Multi-tab & popup target discovery (Target.setDiscoverTargets)
@@ -30,10 +33,14 @@ Target Web App (localhost / file://)
         │
         ▼
   Stage Controller & Host Wiring (stage/controller.ts, host.ts)
-  - workspaceTab: URL bar, multi-tab bar, custom WxH/rotate, auth profiles, emulation/mocks, flows, Watch turns
+  - Per conversation: live page, tabs, logs, emulation, viewports, theme, active profile, shots, diffs, pins, turn baseline
+  - Per workspace: cookies, routes, baselines, flows, Watch turns; also the whole state for a client that names no
+    conversation, such as the phone
+  - workspaceTab (perConversation): URL bar, multi-tab bar, custom WxH/rotate, auth profiles, emulation/mocks, flows, Watch turns
   - items: "snap" & "diff" canvas pages with preserved media
   - 9 MCP tools: stage_snap, stage_act, stage_diff, stage_inspect, stage_eval, stage_tree, stage_logs, stage_emulate, stage_suite
-  - activity hook: Watch turns diffs live SPA state when active, falling back to fresh navigation
+  - activity hook: Watch turns diffs the page of the conversation whose turn ended, live SPA state when active, falling
+    back to fresh navigation
         │
         ▼
   React 19 Canvas View (view/)

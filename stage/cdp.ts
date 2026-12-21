@@ -311,7 +311,8 @@ export class CdpBrowserPool {
     }
     const { targetId } = await client.send<{ targetId: string }>("Target.createTarget", {
       url: options.url ?? "about:blank",
-      ...(browserContextId ? { browserContextId } : {}),
+      // Of the pages sharing a window only the front one runs; Chrome never answers for the others, so each gets its own.
+      ...(browserContextId ? { browserContextId } : { newWindow: true }),
     });
     return this.attachPage(client, targetId, browserContextId);
   }
