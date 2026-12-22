@@ -13,7 +13,7 @@ A [Mirador](https://github.com/getmirador/mirador) plugin combining a **live str
   - `stage_tree`: Compact semantic / ARIA tree with stable selectors.
   - `stage_act`: Multi-step browser automation (`click`, `dblclick`, `rightclick`, `drag`, `fill`, `select`, `check`, `upload`, `press` chords, `wait`, `assert`, `eval`, tabs).
   - `stage_eval`: Evaluate JS / async expressions in the live page.
-  - `stage_logs`: Query console logs and network request/response bodies.
+  - `stage_logs`: Query console logs and network request/response bodies. Cookies, sign-ins, passwords, tokens and keys are masked before Stage keeps a request.
   - `stage_emulate`: Throttling, reduced motion, custom headers, and API mocks.
   - `stage_snap` (also `/stage:stage_snap`), `stage_diff`, `stage_inspect`, and `stage_suite`.
 

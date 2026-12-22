@@ -12,6 +12,7 @@ import {
   type ThemeScheme,
   type ViewportSpec,
 } from "./model.ts";
+import { maskBody, maskHeaders, maskUrl } from "./secrets.ts";
 
 const MAX_CONSOLE_ENTRIES = 120;
 const MAX_NETWORK_ENTRIES = 150;
@@ -305,7 +306,7 @@ function sanitizeHeaders(raw: unknown): Record<string, string> | undefined {
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof v === "string") out[k] = v.slice(0, 500);
   }
-  return Object.keys(out).length > 0 ? out : undefined;
+  return Object.keys(out).length > 0 ? maskHeaders(out) : undefined;
 }
 
 /** Captures full console logs and full network waterfall (including request & response bodies) on a CDP page. */
@@ -352,7 +353,7 @@ export function attachDiagnostics(page: ManagedPage): DiagnosticsCollector {
       pushConsole({
         level,
         text: text || `console.${level}`,
-        url: frames?.[0]?.url || undefined,
+        url: frames?.[0]?.url ? maskUrl(frames[0].url) : undefined,
         line: typeof frames?.[0]?.lineNumber === "number" ? frames[0].lineNumber + 1 : undefined,
         timestamp: Date.now(),
       });
@@ -366,7 +367,7 @@ export function attachDiagnostics(page: ManagedPage): DiagnosticsCollector {
       pushConsole({
         level: "error",
         text,
-        url: details?.url || undefined,
+        url: details?.url ? maskUrl(details.url) : undefined,
         line: typeof details?.lineNumber === "number" ? details.lineNumber + 1 : undefined,
         timestamp: Date.now(),
       });
@@ -382,19 +383,19 @@ export function attachDiagnostics(page: ManagedPage): DiagnosticsCollector {
       inFlight.add(reqId);
       const existing = byRequestId.get(reqId);
       if (existing) {
-        existing.url = req.url;
+        existing.url = maskUrl(req.url);
         existing.method = req.method ?? existing.method;
         return;
       }
       pushNetwork({
         id: reqId,
-        url: req.url,
+        url: maskUrl(req.url),
         method: req.method ?? "GET",
         resourceType: typeof params.type === "string" ? params.type : undefined,
         status: null,
         failed: false,
         requestHeaders: sanitizeHeaders(req.headers),
-        requestBody: typeof req.postData === "string" ? req.postData.slice(0, 8_000) : undefined,
+        requestBody: typeof req.postData === "string" ? maskBody(req.postData.slice(0, 8_000)) : undefined,
         startedAt: Date.now(),
       });
     }),
@@ -409,7 +410,7 @@ export function attachDiagnostics(page: ManagedPage): DiagnosticsCollector {
       if (!entry && res.url && !res.url.startsWith("data:")) {
         entry = {
           id: reqId,
-          url: res.url,
+          url: maskUrl(res.url),
           method: "GET",
           resourceType: typeof params.type === "string" ? params.type : undefined,
           status: null,
@@ -447,7 +448,7 @@ export function attachDiagnostics(page: ManagedPage): DiagnosticsCollector {
           .then((res) => {
             if (!res?.body) return;
             const text = res.base64Encoded ? Buffer.from(res.body, "base64").toString("utf8") : res.body;
-            entry.responseBody = text.slice(0, MAX_BODY_CHARS);
+            entry.responseBody = maskBody(text.slice(0, MAX_BODY_CHARS));
           })
           .catch(() => {});
       }
@@ -497,7 +498,7 @@ export function attachDiagnostics(page: ManagedPage): DiagnosticsCollector {
         const res = await page.send<{ body?: string; base64Encoded?: boolean }>("Network.getResponseBody", { requestId }, 3000);
         if (!res?.body) return undefined;
         const text = res.base64Encoded ? Buffer.from(res.body, "base64").toString("utf8") : res.body;
-        const trimmed = text.slice(0, MAX_BODY_CHARS);
+        const trimmed = maskBody(text.slice(0, MAX_BODY_CHARS));
         if (entry) entry.responseBody = trimmed;
         return trimmed;
       } catch {
