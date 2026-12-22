@@ -40,6 +40,7 @@ import {
   type VisibleChromeStatus,
 } from "./model.ts";
 import { pngToDataUrl } from "./png.ts";
+import { maskAddresses, maskUrl, withoutSecretHeaders } from "./secrets.ts";
 import { LivePageSession, type LiveFramePollResult, type LiveSnapResult } from "./session.ts";
 import { loadStageSuiteConfig } from "./suite.ts";
 
@@ -63,6 +64,7 @@ interface PersistedWorkspaceState {
   activeProfile: string;
   profiles: string[];
   emulation: EmulationConfig;
+  keepsSecrets: boolean;
   flows: StageFlow[];
 }
 
@@ -149,13 +151,24 @@ function emptyState(): PersistedWorkspaceState {
     activeProfile: "default",
     profiles: ["default"],
     emulation: defaultEmulationConfig(),
+    keepsSecrets: true,
     flows: [],
   };
 }
 
-function withRoute(routes: StageRoute[], url: string): StageRoute[] {
+function withRoute(kept: StageRoute[], url: string): StageRoute[] {
+  const routes = withFullAddress(kept, url);
   if (routes.some((r) => r.url === url)) return routes;
   return [{ id: `route-${Date.now()}`, url, label: routeLabelOf(url) }, ...routes].slice(0, MAX_ROUTES);
+}
+
+/** The routes, where one that was saved without this address's secrets has the whole address again. */
+const withFullAddress = (routes: StageRoute[], url: string) => routes.map((route) => (route.url === maskUrl(url) ? { ...route, url } : route));
+
+/** Keeps a baseline in place of the one its address had, saved with its secrets or without. */
+function keepBaseline(baselines: Record<string, StageShot>, key: string, shot: StageShot) {
+  delete baselines[maskedBaselineKey(key)];
+  baselines[key] = shot;
 }
 
 function stripShotData(shot: StageShot): StageShot {
@@ -175,6 +188,20 @@ function stripShotData(shot: StageShot): StageShot {
 function stripDiffData(diff: ShotDiff): ShotDiff {
   const { beforeImageDataUrl: _b, afterImageDataUrl: _a, diffImageDataUrl: _d, ...rest } = diff;
   return rest;
+}
+
+const maskedBaselineKey = (key: string) =>
+  key.startsWith("flow:") ? key : key.replace(/^(.*)(\|[^|]*\|[^|]*)$/s, (_, url: string, viewportAndTheme: string) => maskUrl(url) + viewportAndTheme);
+
+/** What is saved while secrets aren't kept: addresses with theirs masked, and none of the extra headers that hold one. */
+function withoutSecrets(state: PersistedWorkspaceState): PersistedWorkspaceState {
+  const masked = maskAddresses(state);
+  return {
+    ...masked,
+    routes: masked.routes.filter(({ url }, index, routes) => routes.findIndex((route) => route.url === url) === index),
+    baselines: Object.fromEntries(Object.entries(masked.baselines).map(([key, shot]) => [maskedBaselineKey(key), shot])),
+    emulation: { ...masked.emulation, extraHeaders: withoutSecretHeaders(state.emulation.extraHeaders) },
+  };
 }
 
 function stripPinData(pin: StagePin): StagePin {
@@ -241,6 +268,8 @@ export class StageController {
   private readonly conversationWorkspaces = new Map<string, string>();
   private readonly turnLocks = new Map<string, Promise<void>>();
   private readonly turnBaselines = new Map<string, Record<string, StageShot>>();
+  /** The whole state of each workspace that doesn't save secrets, so its pages and headers work until Stage restarts. */
+  private readonly unsavedSecrets = new Map<string, PersistedWorkspaceState>();
 
   constructor(
     browser?: StageBrowser,
@@ -322,12 +351,19 @@ export class StageController {
   }
 
   private activeSessionFor(workspaceId: string, storage: CanvasPluginStorage, overrideProfile?: string): LivePageSession | undefined {
-    const profile = sanitizeProfileName(overrideProfile ?? this.readPersisted(storage).activeProfile);
+    const profile = sanitizeProfileName(overrideProfile ?? this.readPersisted(workspaceId, storage).activeProfile);
     return this.sessions.get(this.poolKey(workspaceId, profile));
   }
 
+  /** What names a page in the title of what Stage publishes of it. */
+  titleLabelOf(workspaceId: string, storage: CanvasPluginStorage, url: string): string {
+    const label = routeLabelOf(url);
+    return this.readPersisted(workspaceId, storage).keepsSecrets ? label : maskUrl(label);
+  }
+
   /** Copies referenced PNGs into a durable published/ folder so rolling workspace cache pruning never breaks canvas items. */
-  preserveItemMedia(workspaceId: string, data: StageCanvasItemData): StageCanvasItemData {
+  preserveItemMedia(workspaceId: string, storage: CanvasPluginStorage, shown: StageCanvasItemData): StageCanvasItemData {
+    const data = this.readPersisted(workspaceId, storage).keepsSecrets ? shown : maskAddresses(shown);
     const pubDir = this.publishedDirFor(workspaceId);
     const copyToPublished = (srcPath: string | null | undefined, prefix: string): string | undefined => {
       if (!srcPath || !existsSync(srcPath)) return srcPath ?? undefined;
@@ -372,8 +408,8 @@ export class StageController {
     this.conversationWorkspaces.set(conversationId, workspaceId);
   }
 
-  readPersisted(storage: CanvasPluginStorage): PersistedWorkspaceState {
-    const raw = storage.get(STATE_KEY);
+  readPersisted(workspaceId: string, storage: CanvasPluginStorage): PersistedWorkspaceState {
+    const raw = structuredClone(this.unsavedSecrets.get(workspaceId)) ?? storage.get(STATE_KEY);
     if (!raw || typeof raw !== "object") return emptyState();
     const s = raw as Partial<PersistedWorkspaceState>;
     const rawEm = s.emulation && typeof s.emulation === "object" ? (s.emulation as Partial<EmulationConfig>) : {};
@@ -406,6 +442,7 @@ export class StageController {
         extraHeaders: rawEm.extraHeaders && typeof rawEm.extraHeaders === "object" ? { ...rawEm.extraHeaders } : {},
         mocks: Array.isArray(rawEm.mocks) ? rawEm.mocks : [],
       },
+      keepsSecrets: s.keepsSecrets !== false,
       flows: Array.isArray(s.flows) ? s.flows : [],
     };
   }
@@ -418,12 +455,14 @@ export class StageController {
       diffs: state.diffs.map(stripDiffData),
       pins: state.pins.map(stripPinData),
     };
-    storage.set(STATE_KEY, clean);
+    if (clean.keepsSecrets) this.unsavedSecrets.delete(workspaceId);
+    else this.unsavedSecrets.set(workspaceId, structuredClone(clean));
+    storage.set(STATE_KEY, clean.keepsSecrets ? clean : withoutSecrets(clean));
     this.pruneCache(workspaceId, clean);
   }
 
-  listFlows(workspaceFolder: string | undefined, storage: CanvasPluginStorage): { flows: StageFlow[]; hasSuiteConfig: boolean } {
-    const state = this.readPersisted(storage);
+  listFlows(workspaceId: string, workspaceFolder: string | undefined, storage: CanvasPluginStorage): { flows: StageFlow[]; hasSuiteConfig: boolean } {
+    const state = this.readPersisted(workspaceId, storage);
     let configFlows: StageFlow[] = [];
     let hasSuiteConfig = false;
     try {
@@ -441,13 +480,13 @@ export class StageController {
   }
 
   tabState(workspaceId: string, workspaceName: string, storage: CanvasPluginStorage, workspaceFolder?: string): StageTabState {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const live = this.sessions.get(this.poolKey(workspaceId, state.activeProfile))?.info ?? null;
     const visible = this.visibleChromes.get(workspaceId);
     const visibleChrome: VisibleChromeStatus | null = visible
       ? { open: true, profile: visible.profile, url: visible.url }
       : null;
-    const { flows, hasSuiteConfig } = this.listFlows(workspaceFolder, storage);
+    const { flows, hasSuiteConfig } = this.listFlows(workspaceId, workspaceFolder, storage);
 
     return {
       workspaceName,
@@ -469,6 +508,7 @@ export class StageController {
       profiles: state.profiles,
       visibleChrome,
       emulation: state.emulation,
+      keepsSecrets: state.keepsSecrets,
       flows,
       hasSuiteConfig,
     };
@@ -477,19 +517,20 @@ export class StageController {
   setConfig(
     workspaceId: string,
     storage: CanvasPluginStorage,
-    patch: Partial<Pick<PersistedWorkspaceState, "url" | "selectedViewports" | "themeMode" | "watchTurns">>,
+    patch: Partial<Pick<PersistedWorkspaceState, "url" | "selectedViewports" | "themeMode" | "watchTurns" | "keepsSecrets">>,
   ): PersistedWorkspaceState {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     if (patch.url !== undefined) state.url = patch.url;
     if (patch.selectedViewports !== undefined && patch.selectedViewports.length > 0) state.selectedViewports = patch.selectedViewports;
     if (patch.themeMode !== undefined) state.themeMode = patch.themeMode;
     if (patch.watchTurns !== undefined) state.watchTurns = patch.watchTurns;
+    if (patch.keepsSecrets !== undefined) state.keepsSecrets = patch.keepsSecrets;
     this.writePersisted(workspaceId, storage, state);
     return state;
   }
 
   async setEmulation(workspaceId: string, storage: CanvasPluginStorage, patch: Partial<EmulationConfig>): Promise<EmulationConfig> {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const next: EmulationConfig = {
       throttle: patch.throttle ?? state.emulation.throttle,
       reducedMotion: patch.reducedMotion !== undefined ? patch.reducedMotion : state.emulation.reducedMotion,
@@ -508,7 +549,7 @@ export class StageController {
   }
 
   async addMockRule(workspaceId: string, storage: CanvasPluginStorage, rule: Omit<MockRouteRule, "id"> & { id?: string }): Promise<MockRouteRule> {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const created: MockRouteRule = {
       id: rule.id?.trim() || `mock-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       urlPattern: rule.urlPattern.trim(),
@@ -527,20 +568,20 @@ export class StageController {
   }
 
   async removeMockRule(workspaceId: string, storage: CanvasPluginStorage, mockId: string): Promise<void> {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const mocks = state.emulation.mocks.filter((m) => m.id !== mockId);
     await this.setEmulation(workspaceId, storage, { mocks });
   }
 
   async toggleMockRule(workspaceId: string, storage: CanvasPluginStorage, mockId: string): Promise<void> {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const mocks = state.emulation.mocks.map((m) => (m.id === mockId ? { ...m, enabled: m.enabled === false } : m));
     await this.setEmulation(workspaceId, storage, { mocks });
   }
 
   async switchProfile(workspaceId: string, storage: CanvasPluginStorage, rawName: string): Promise<{ profile: string; profiles: string[] }> {
     const profile = sanitizeProfileName(rawName);
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     state.activeProfile = profile;
     if (!state.profiles.includes(profile)) state.profiles = [...state.profiles, profile];
     this.writePersisted(workspaceId, storage, state);
@@ -567,7 +608,7 @@ export class StageController {
     } catch {
       // Best-effort profile folder cleanup.
     }
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     state.profiles = state.profiles.filter((p) => p !== profile);
     if (state.activeProfile === profile) state.activeProfile = "default";
     this.writePersisted(workspaceId, storage, state);
@@ -579,7 +620,7 @@ export class StageController {
     rawUrl?: string,
     onExited?: () => void,
   ): Promise<VisibleChromeStatus> {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const profile = state.activeProfile;
     const existing = this.visibleChromes.get(workspaceId);
     if (existing) {
@@ -622,7 +663,7 @@ export class StageController {
       this.visibleChromes.delete(workspaceId);
       await handle.close().catch(() => {});
     }
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const targetUrl = handle?.url && handle.url !== "about:blank" ? handle.url : state.url;
     if (!targetUrl) return null;
     const res = await this.liveOpen(workspaceId, storage, targetUrl);
@@ -631,7 +672,8 @@ export class StageController {
 
   addRoute(workspaceId: string, storage: CanvasPluginStorage, rawUrl: string, label?: string): StageRoute {
     const url = normalizeUrl(rawUrl);
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
+    state.routes = withFullAddress(state.routes, url);
     const existing = state.routes.find((r) => r.url === url);
     if (existing) {
       if (label?.trim()) existing.label = label.trim();
@@ -651,7 +693,7 @@ export class StageController {
   }
 
   removeRoute(workspaceId: string, storage: CanvasPluginStorage, routeId: string) {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     state.routes = state.routes.filter((r) => r.id !== routeId);
     this.writePersisted(workspaceId, storage, state);
   }
@@ -663,7 +705,7 @@ export class StageController {
   ): StageFlow {
     const name = flow.name.trim();
     if (!name) throw new Error("Flow name cannot be empty.");
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const entry: StageFlow = {
       id: flow.id?.trim() || `flow-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name,
@@ -679,7 +721,7 @@ export class StageController {
   }
 
   removeFlow(workspaceId: string, storage: CanvasPluginStorage, flowId: string) {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     state.flows = state.flows.filter((f) => f.id !== flowId);
     this.writePersisted(workspaceId, storage, state);
   }
@@ -691,7 +733,7 @@ export class StageController {
     result: LiveSnapResult,
     options: { saveAsBaseline?: boolean; flowId?: string; openedUrl?: string } = {},
   ): { shot: StageShot; live: LiveSessionInfo; diffs: ShotDiff[] } {
-    const next = this.readPersisted(storage);
+    const next = this.readPersisted(workspaceId, storage);
     next.url = result.shot.url;
     if (options.openedUrl) next.routes = withRoute(next.routes, normalizeUrl(options.openedUrl));
     const others = next.shots.filter(
@@ -700,7 +742,7 @@ export class StageController {
     next.shots = [result.shot, ...others];
 
     if (options.saveAsBaseline) {
-      next.baselines[baselineKey(result.shot.url, result.shot.viewport.id, result.shot.theme, options.flowId)] = result.shot;
+      keepBaseline(next.baselines, baselineKey(result.shot.url, result.shot.viewport.id, result.shot.theme, options.flowId), result.shot);
       next.diffs = [];
     } else {
       next.diffs = this.computeDiffs(workspaceId, next.shots, next.baselines, options.flowId);
@@ -718,7 +760,7 @@ export class StageController {
     this.capturingWorkspaces.add(workspaceId);
     this.lastErrors.set(workspaceId, null);
     try {
-      const state = this.readPersisted(storage);
+      const state = this.readPersisted(workspaceId, storage);
       const profile = sanitizeProfileName(options.profile ?? state.activeProfile);
       const session = this.sessionFor(workspaceId, profile);
       const result = await fn(session, state);
@@ -849,7 +891,7 @@ export class StageController {
   async liveClearSession(workspaceId: string, storage: CanvasPluginStorage) {
     const session = this.activeSessionFor(workspaceId, storage);
     if (session) await session.clearSession();
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     state.shots = [];
     state.diffs = [];
     state.pins = [];
@@ -877,7 +919,7 @@ export class StageController {
   }
 
   async capture(workspaceId: string, storage: CanvasPluginStorage, req: CaptureRequest = {}): Promise<{ shots: StageShot[]; diffs: ShotDiff[] }> {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const profile = sanitizeProfileName(req.profile ?? state.activeProfile);
     if (req.useLiveSession && this.sessions.get(this.poolKey(workspaceId, profile))?.isOpen) {
       const res = await this.runLiveAction(
@@ -930,7 +972,7 @@ export class StageController {
         }
       }
 
-      const next = this.readPersisted(storage);
+      const next = this.readPersisted(workspaceId, storage);
       next.url = url;
       next.selectedViewports = viewportSpecs.map((v) => v.id);
       next.themeMode = themeMode;
@@ -938,7 +980,7 @@ export class StageController {
       next.shots = shots;
       if (req.saveAsBaseline) {
         for (const shot of shots) {
-          next.baselines[baselineKey(url, shot.viewport.id, shot.theme)] = shot;
+          keepBaseline(next.baselines, baselineKey(url, shot.viewport.id, shot.theme), shot);
         }
         next.diffs = [];
       } else {
@@ -955,7 +997,7 @@ export class StageController {
   }
 
   async compare(workspaceId: string, storage: CanvasPluginStorage, req: CompareRequest = {}): Promise<{ shots: StageShot[]; diffs: ShotDiff[]; baselineUrl: string }> {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const profile = sanitizeProfileName(req.profile ?? state.activeProfile);
     const url = normalizeUrl(req.url ?? state.url);
     const viewportSpecs = (req.viewports && req.viewports.length > 0 ? req.viewports : state.selectedViewports).map(parseViewport);
@@ -1013,7 +1055,7 @@ export class StageController {
         );
       }
 
-      const next = this.readPersisted(storage);
+      const next = this.readPersisted(workspaceId, storage);
       next.url = url;
       next.shots = shots;
       next.diffs = diffs;
@@ -1028,7 +1070,7 @@ export class StageController {
   }
 
   async evalInWorkspace(workspaceId: string, storage: CanvasPluginStorage, req: EvalRequest): Promise<{ value: unknown; url: string }> {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const profile = sanitizeProfileName(req.profile ?? state.activeProfile);
     const session = this.sessions.get(this.poolKey(workspaceId, profile));
     if ((req.useLiveSession !== false || !req.url) && session?.isOpen && (!req.url || req.useLiveSession)) {
@@ -1056,7 +1098,7 @@ export class StageController {
     storage: CanvasPluginStorage,
     req: AriaTreeRequest = {},
   ): Promise<{ url: string; title: string; nodes: AriaTreeNode[] }> {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const profile = sanitizeProfileName(req.profile ?? state.activeProfile);
     const session = this.sessions.get(this.poolKey(workspaceId, profile));
     if ((req.useLiveSession !== false || !req.url) && session?.isOpen && (!req.url || req.useLiveSession)) {
@@ -1089,7 +1131,7 @@ export class StageController {
     storage: CanvasPluginStorage,
     query: LogsQuery = {},
   ): Promise<{ url: string; consoleLogs: ConsoleEntry[]; networkEntries: NetworkEntry[] }> {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const session = this.activeSessionFor(workspaceId, storage);
     const liveShot = state.shots[0];
     const url = session?.info?.url || liveShot?.url || state.url || "";
@@ -1139,7 +1181,7 @@ export class StageController {
       const liveBody = await session.getResponseBody(requestId);
       if (liveBody !== undefined) return liveBody;
     }
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     for (const shot of state.shots) {
       const found = shot.networkEntries?.find((n) => n.id === requestId);
       if (found?.responseBody !== undefined) return found.responseBody;
@@ -1165,7 +1207,7 @@ export class StageController {
     flowId: string,
     options: { saveAsBaseline?: boolean } = {},
   ): Promise<StageSuiteResult> {
-    const { flows } = this.listFlows(workspaceFolder, storage);
+    const { flows } = this.listFlows(workspaceId, workspaceFolder, storage);
     const flow = flows.find((f) => f.id === flowId || f.name === flowId);
     if (!flow) throw new Error(`Flow "${flowId}" not found.`);
     const [result] = await this.runSuite(workspaceId, workspaceFolder, storage, {
@@ -1182,7 +1224,7 @@ export class StageController {
     options: { flowIds?: string[]; saveAsBaseline?: boolean } = {},
   ): Promise<StageSuiteResult[]> {
     const cfg = loadStageSuiteConfig(workspaceFolder);
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const allFlows = [...(cfg?.flows ?? []), ...state.flows.map((f) => ({ ...f, source: "saved" as const }))];
     const selected =
       options.flowIds && options.flowIds.length > 0
@@ -1260,7 +1302,7 @@ export class StageController {
   }
 
   setBaselineFromCurrent(workspaceId: string, storage: CanvasPluginStorage): number {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     if (state.shots.length === 0) throw new Error("Snap a URL first before setting a baseline.");
     const cacheDir = this.cacheDirFor(workspaceId);
     for (const shot of state.shots) {
@@ -1271,7 +1313,7 @@ export class StageController {
         copyFileSync(shot.imagePath, durablePath);
         persistedShot = { ...shot, imagePath: durablePath };
       }
-      state.baselines[baselineKey(persistedShot.url, persistedShot.viewport.id, persistedShot.theme)] = persistedShot;
+      keepBaseline(state.baselines, baselineKey(persistedShot.url, persistedShot.viewport.id, persistedShot.theme), persistedShot);
     }
     state.diffs = [];
     this.writePersisted(workspaceId, storage, state);
@@ -1279,7 +1321,7 @@ export class StageController {
   }
 
   clearBaselines(workspaceId: string, storage: CanvasPluginStorage) {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     state.baselines = {};
     state.diffs = [];
     this.writePersisted(workspaceId, storage, state);
@@ -1296,7 +1338,7 @@ export class StageController {
               throw new Error("Provide a CSS selector, point { x, y }, or box { x, y, width, height } to inspect.");
             })();
 
-    const state = storage ? this.readPersisted(storage) : emptyState();
+    const state = storage ? this.readPersisted(workspaceId, storage) : emptyState();
     const profile = sanitizeProfileName(req.profile ?? state.activeProfile);
     const session = this.sessions.get(this.poolKey(workspaceId, profile));
     if ((req.useLiveSession || !req.url) && session?.isOpen) {
@@ -1330,13 +1372,13 @@ export class StageController {
     const existingPngBytes = existsSync(shot.imagePath) ? new Uint8Array(readFileSync(shot.imagePath)) : undefined;
     const inspectTarget = target.mode === "point" ? ({ kind: "point", x: target.x, y: target.y } as const) : ({ kind: "box", box: target.box } as const);
 
-    const state = storage ? this.readPersisted(storage) : emptyState();
+    const state = storage ? this.readPersisted(workspaceId, storage) : emptyState();
     const profile = state.activeProfile;
     const session = this.sessions.get(this.poolKey(workspaceId, profile));
     const liveMatches =
       session?.isOpen &&
       session.info &&
-      session.info.url === shot.url &&
+      [session.info.url, maskUrl(session.info.url)].includes(shot.url) &&
       session.info.viewport.id === shot.viewport.id &&
       session.info.theme === shot.theme;
 
@@ -1380,35 +1422,36 @@ export class StageController {
     target: { mode: "point"; x: number; y: number } | { mode: "box"; box: Rect },
     note = "",
   ): Promise<StagePin> {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     const shot = state.shots.find((s) => s.id === shotId);
     if (!shot) throw new Error("Shot not found; snap the page again first.");
     const pin = await this.createPinForShot(workspaceId, shot, state.pins, target, note, storage);
-    state.pins = [...state.pins, pin];
-    this.writePersisted(workspaceId, storage, state);
+    const next = this.readPersisted(workspaceId, storage);
+    next.pins = [...next.pins, pin];
+    this.writePersisted(workspaceId, storage, next);
     return pin;
   }
 
   updatePinNote(workspaceId: string, storage: CanvasPluginStorage, pinId: string, note: string) {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     state.pins = state.pins.map((p) => (p.id === pinId ? { ...p, note } : p));
     this.writePersisted(workspaceId, storage, state);
   }
 
   removePin(workspaceId: string, storage: CanvasPluginStorage, pinId: string) {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     state.pins = state.pins.filter((p) => p.id !== pinId).map((p, idx) => ({ ...p, index: idx + 1 }));
     this.writePersisted(workspaceId, storage, state);
   }
 
   clearPins(workspaceId: string, storage: CanvasPluginStorage) {
-    const state = this.readPersisted(storage);
+    const state = this.readPersisted(workspaceId, storage);
     state.pins = [];
     this.writePersisted(workspaceId, storage, state);
   }
 
-  formatWorkspacePins(storage: CanvasPluginStorage, pinIds?: string[], extraNote?: string): string {
-    const state = this.readPersisted(storage);
+  formatWorkspacePins(workspaceId: string, storage: CanvasPluginStorage, pinIds?: string[], extraNote?: string): string {
+    const state = this.readPersisted(workspaceId, storage);
     const selected = pinIds && pinIds.length > 0 ? state.pins.filter((p) => pinIds.includes(p.id)) : state.pins;
     return formatPinsPrompt(selected, extraNote);
   }
@@ -1429,14 +1472,14 @@ export class StageController {
       targets.map(async (workspaceId) => {
         const handle = getWorkspaceStorage(workspaceId);
         if (!handle) return;
-        const state = this.readPersisted(handle.storage);
+        const state = this.readPersisted(workspaceId, handle.storage);
         if (!state.watchTurns || !state.url) return;
 
         const prevLock = this.turnLocks.get(workspaceId) ?? Promise.resolve();
         const run = prevLock
           .catch(() => {})
           .then(async () => {
-            const fresh = this.readPersisted(handle.storage);
+            const fresh = this.readPersisted(workspaceId, handle.storage);
             if (!fresh.watchTurns || !fresh.url) return;
             const liveSession = this.sessions.get(this.poolKey(workspaceId, fresh.activeProfile));
 
@@ -1452,7 +1495,7 @@ export class StageController {
               const beforeMap = this.turnBaselines.get(workspaceId) ?? fresh.baselines;
               const afterSnap = await liveSession.snapshotCurrent({ durable: true });
               const diffs = this.computeDiffs(workspaceId, [afterSnap.shot], beforeMap);
-              const updated = this.readPersisted(handle.storage);
+              const updated = this.readPersisted(workspaceId, handle.storage);
               const others = updated.shots.filter(
                 (s) => !(s.viewport.id === afterSnap.shot.viewport.id && s.theme === afterSnap.shot.theme),
               );
@@ -1508,7 +1551,7 @@ export class StageController {
               }
             }
             const diffs = this.computeDiffs(workspaceId, afterShots, beforeMap);
-            const updated = this.readPersisted(handle.storage);
+            const updated = this.readPersisted(workspaceId, handle.storage);
             updated.shots = afterShots;
             updated.diffs = diffs;
             updated.lastTurnAutoDiffAt = Date.now();
@@ -1533,7 +1576,8 @@ export class StageController {
     for (const after of afterShots) {
       const base =
         (flowId ? baselines[baselineKey(after.url, after.viewport.id, after.theme, flowId)] : undefined) ??
-        baselines[baselineKey(after.url, after.viewport.id, after.theme)];
+        baselines[baselineKey(after.url, after.viewport.id, after.theme)] ??
+        baselines[maskedBaselineKey(baselineKey(after.url, after.viewport.id, after.theme))];
       if (!base || !existsSync(base.imagePath) || !existsSync(after.imagePath)) continue;
 
       const beforeBytes = new Uint8Array(readFileSync(base.imagePath));

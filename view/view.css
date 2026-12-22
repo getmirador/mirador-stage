@@ -23,6 +23,10 @@ html, body, #root {
   color: var(--mirador-muted, light-dark(#6b7280, #9097a6));
   font-size: 12px;
 }
+.warning-text {
+  color: light-dark(#92400e, #fcd34d);
+  font-size: 11.5px;
+}
 
 .loading-state {
   display: grid;

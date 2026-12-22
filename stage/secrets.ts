@@ -55,6 +55,16 @@ export function maskUrl(url: string): string {
   return maskTokens(withoutSignIn.replace(FORM_FIELD, (field, start: string, name: string) => (isSecretParam(name) ? `${start}${name}=${MASK}` : field)));
 }
 
+/** A route is labelled with its address, and a page without a title takes its address for one. */
+const ADDRESS_FIELD = /^(?:url|baselineUrl|label|title)$/;
+
+/** A copy with the secrets masked in every page address it holds, at any depth. */
+export const maskAddresses = <T>(value: T): T =>
+  JSON.parse(JSON.stringify(value), (field, held) => (typeof held === "string" && ADDRESS_FIELD.test(field) ? maskUrl(held) : held));
+
+export const withoutSecretHeaders = (headers: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(headers).filter(([name, value]) => maskHeader(name, value) === value));
+
 /** A request or response body, whole or cut short, with the values of password, token and key fields masked. */
 export function maskBody(body: string): string {
   const masked = body

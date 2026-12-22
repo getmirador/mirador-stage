@@ -204,7 +204,7 @@ describe.skipIf(!browserInfo.available)("Stage v0.3.0 full capability integratio
       expect(fullCap.shots[0]!.height).toBeGreaterThan(1200);
 
       // Published media preservation places PNGs under published/ safe from rolling cache pruning
-      const preserved = controller.preserveItemMedia("ws-iso-a", {
+      const preserved = controller.preserveItemMedia("ws-iso-a", storageA, {
         kind: "snap",
         url: `${baseUrl}/`,
         capturedAt: Date.now(),

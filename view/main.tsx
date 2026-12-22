@@ -647,6 +647,21 @@ function WorkspaceTabApp() {
                 </button>
               )}
             </div>
+            <div className="sub-panel-row">
+              <label className="inline-check">
+                <input
+                  type="checkbox"
+                  checked={state.keepsSecrets}
+                  onChange={(e) => void sendAction({ type: "set-config", keepsSecrets: e.target.checked }).catch((error) => setBannerError(errorText(error)))}
+                />
+                Save secrets in page addresses and extra headers
+              </label>
+              <span className={state.keepsSecrets ? "warning-text" : "muted-text"}>
+                {state.keepsSecrets
+                  ? "⚠ Tokens and passwords in them are saved on this computer as readable text."
+                  : "Stage forgets them when Mirador restarts, so enter them again then."}
+              </span>
+            </div>
           </div>
         )}
 

@@ -20,7 +20,6 @@ import {
   formatAriaTree,
   formatDiagnosticPrompt,
   formatPinsPrompt,
-  routeLabelOf,
   type A11yIssue,
   type ConsoleEntry,
   type ConsoleLevel,
@@ -227,7 +226,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         notifyWorkspace(context.workspace.id);
 
         const url = shots[0]?.url ?? String(input.url ?? "");
-        const itemData = controller.preserveItemMedia(context.workspace.id, {
+        const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
           kind: "snap",
           url,
           capturedAt: Date.now(),
@@ -236,7 +235,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         });
         context.publish({
           type: "snap",
-          title: `Snapshot · ${routeLabelOf(url)}`,
+          title: `Snapshot · ${controller.titleLabelOf(context.workspace.id, wsStorage, url)}`,
           data: itemData,
         });
 
@@ -346,7 +345,7 @@ const host: CanvasHost<StageCanvasItemData> = {
 
         const matchingDiffs = res.diffs.filter((d) => d.shotId === res.shot.id);
         if (input.diffAgainstBaseline === true && matchingDiffs.length > 0) {
-          const itemData = controller.preserveItemMedia(context.workspace.id, {
+          const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
             kind: "diff",
             url: res.shot.url,
             baselineUrl: matchingDiffs[0]!.baselineUrl,
@@ -357,13 +356,13 @@ const host: CanvasHost<StageCanvasItemData> = {
           });
           context.publish({
             type: "diff",
-            title: `Diff · ${routeLabelOf(res.shot.url)}`,
+            title: `Diff · ${controller.titleLabelOf(context.workspace.id, wsStorage, res.shot.url)}`,
             data: itemData,
           });
           return `Executed ${res.stepLog.length} step(s) on ${res.shot.url} (${res.stepLog.join(" → ")}):\n${summarizeDiffsForAgent(matchingDiffs)}\n${summarizeShotsForAgent([res.shot])}`;
         }
 
-        const itemData = controller.preserveItemMedia(context.workspace.id, {
+        const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
           kind: "snap",
           url: res.shot.url,
           capturedAt: Date.now(),
@@ -372,7 +371,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         });
         context.publish({
           type: "snap",
-          title: `Snapshot · ${routeLabelOf(res.shot.url)}`,
+          title: `Snapshot · ${controller.titleLabelOf(context.workspace.id, wsStorage, res.shot.url)}`,
           data: itemData,
         });
         return `Executed ${res.stepLog.length} step(s) → now at ${res.shot.url} (${res.stepLog.join(" → ")}):\n${summarizeShotsForAgent([res.shot])}`;
@@ -406,7 +405,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         notifyWorkspace(context.workspace.id);
 
         const url = shots[0]?.url ?? String(input.url ?? "");
-        const itemData = controller.preserveItemMedia(context.workspace.id, {
+        const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
           kind: "diff",
           url,
           baselineUrl,
@@ -417,7 +416,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         });
         context.publish({
           type: "diff",
-          title: `Diff · ${routeLabelOf(url)}`,
+          title: `Diff · ${controller.titleLabelOf(context.workspace.id, wsStorage, url)}`,
           data: itemData,
         });
 
@@ -447,7 +446,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         const input = (rawInput ?? {}) as Record<string, unknown>;
         controller.linkConversation(context.conversationId, context.workspace.id);
         const wsStorage = workspaceStorageOf(context.workspace.id, context.storage);
-        const fallbackUrl = controller.readPersisted(wsStorage).url;
+        const fallbackUrl = controller.readPersisted(context.workspace.id, wsStorage).url;
         const explicitUrl = typeof input.url === "string" && input.url.trim() ? input.url : undefined;
 
         const hasPoint = typeof input.x === "number" && typeof input.y === "number";
@@ -694,7 +693,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         const allDiffs = results.flatMap((r) => r.diffs);
         const firstUrl = allShots[0]?.url ?? "";
         if (allDiffs.length > 0) {
-          const itemData = controller.preserveItemMedia(context.workspace.id, {
+          const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
             kind: "diff",
             url: firstUrl,
             baselineUrl: allDiffs[0]!.baselineUrl,
@@ -709,7 +708,7 @@ const host: CanvasHost<StageCanvasItemData> = {
             data: itemData,
           });
         } else if (allShots.length > 0) {
-          const itemData = controller.preserveItemMedia(context.workspace.id, {
+          const itemData = controller.preserveItemMedia(context.workspace.id, wsStorage, {
             kind: "snap",
             url: firstUrl,
             capturedAt: Date.now(),
@@ -753,7 +752,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         const shot = current.shots.find((s) => s.id === shotId);
         if (!shot || !Number.isFinite(x) || !Number.isFinite(y)) throw new Error("Invalid pin target.");
         const pin = await controller.createPinForShot(context.workspace.id, shot, current.pins, { mode: "point", x, y }, "", context.storage);
-        const next = controller.preserveItemMedia(context.workspace.id, { ...current, pins: [...current.pins, pin] });
+        const next = controller.preserveItemMedia(context.workspace.id, workspaceStorageOf(context.workspace.id, context.storage), { ...current, pins: [...current.pins, pin] });
         context.change(item.id, { data: next });
         return next.pins.at(-1) ?? pin;
       }
@@ -763,7 +762,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         const shot = current.shots.find((s) => s.id === shotId);
         if (!shot || !box) throw new Error("Invalid box pin target.");
         const pin = await controller.createPinForShot(context.workspace.id, shot, current.pins, { mode: "box", box }, "", context.storage);
-        const next = controller.preserveItemMedia(context.workspace.id, { ...current, pins: [...current.pins, pin] });
+        const next = controller.preserveItemMedia(context.workspace.id, workspaceStorageOf(context.workspace.id, context.storage), { ...current, pins: [...current.pins, pin] });
         context.change(item.id, { data: next });
         return next.pins.at(-1) ?? pin;
       }
@@ -850,6 +849,7 @@ const host: CanvasHost<StageCanvasItemData> = {
             ...(asStringArray(action.selectedViewports) ? { selectedViewports: asStringArray(action.selectedViewports) } : {}),
             ...(asThemeMode(action.themeMode) ? { themeMode: asThemeMode(action.themeMode) } : {}),
             ...(typeof action.watchTurns === "boolean" ? { watchTurns: action.watchTurns } : {}),
+            ...(typeof action.keepsSecrets === "boolean" ? { keepsSecrets: action.keepsSecrets } : {}),
           });
           context.changed();
           return { ok: true };
@@ -1092,7 +1092,7 @@ const host: CanvasHost<StageCanvasItemData> = {
         case "format-diagnostic": {
           const kind = action.kind === "console" || action.kind === "network" || action.kind === "a11y" ? action.kind : null;
           if (!kind || !action.payload || typeof action.payload !== "object") throw new Error("Invalid diagnostic payload.");
-          const url = typeof action.url === "string" ? action.url : controller.readPersisted(context.storage).url;
+          const url = typeof action.url === "string" ? action.url : controller.readPersisted(wsId, context.storage).url;
           return { text: formatDiagnosticPrompt(kind, url, action.payload as ConsoleEntry | NetworkEntry | A11yIssue) };
         }
         case "save-flow": {
@@ -1189,7 +1189,7 @@ const host: CanvasHost<StageCanvasItemData> = {
           return { ok: true };
         }
         case "format-pins": {
-          const text = controller.formatWorkspacePins(
+          const text = controller.formatWorkspacePins(wsId, 
             context.storage,
             asStringArray(action.pinIds),
             typeof action.extraNote === "string" ? action.extraNote : undefined,

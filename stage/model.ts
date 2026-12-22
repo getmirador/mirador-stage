@@ -373,6 +373,8 @@ export interface StageTabState {
   profiles: string[];
   visibleChrome: VisibleChromeStatus | null;
   emulation: EmulationConfig;
+  /** Whether secrets in page addresses and extra headers are saved with them. */
+  keepsSecrets: boolean;
   flows: StageFlow[];
   hasSuiteConfig: boolean;
 }
