@@ -2,7 +2,7 @@
   "name": "stage",
   "title": "Stage",
   "icon": "icon.svg",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "api": 41,
   "scope": "workspace",
   "defaultWorkspaces": "chosen",
